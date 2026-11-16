@@ -36,6 +36,7 @@ pub struct AppState {
     pub stats_container: Option<String>,
     pub stats_history: VecDeque<StatsPoint>,
     pub inspect: Option<InspectView>,
+    pub layers: Option<LayersView>,
 
     pub config: Config,
 }
@@ -62,6 +63,7 @@ impl AppState {
             stats_container: None,
             stats_history: VecDeque::with_capacity(120),
             inspect: None,
+            layers: None,
             config,
         }
     }
@@ -112,4 +114,10 @@ pub struct Confirm {
 pub struct InspectView {
     pub title: String,
     pub json: String,
+}
+
+#[allow(dead_code)] // read by worker W4's images pane
+pub struct LayersView {
+    pub image: String,
+    pub layers: Vec<docker_core::ImageLayer>,
 }

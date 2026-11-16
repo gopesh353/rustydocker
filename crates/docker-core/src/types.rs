@@ -313,6 +313,11 @@ impl LogBuffer {
         self.lines.iter()
     }
 
+    /// Random access for virtualized rendering (`ScrollArea::show_rows`).
+    pub fn get(&self, index: usize) -> Option<&LogLine> {
+        self.lines.get(index)
+    }
+
     pub fn truncated(&self) -> bool {
         self.lines.len() >= self.capacity
     }

@@ -43,3 +43,14 @@ about against docs.rs or Context7; do not guess.
 
 `crates/docker-core/src/types.rs` and `command.rs` are frozen. The UI only ever
 sends `Request` and consumes `Event`; it never calls bollard directly.
+
+## Fastest way to check an exact API (offline)
+
+The real sources are already vendored by cargo:
+
+```bash
+ls ~/.cargo/registry/src/*/bollard-0.21.1/src
+ls ~/.cargo/registry/src/*/egui-0.37.0/src
+```
+
+Read those instead of guessing; they are the exact versions we build against.

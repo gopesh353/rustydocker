@@ -130,7 +130,9 @@ impl RustyDocker {
                     json,
                 });
             }
-            Event::Layers { .. } => {}
+            Event::Layers { image, layers } => {
+                self.state.layers = Some(crate::state::LayersView { image, layers });
+            }
             Event::ActionDone { message } => {
                 self.state.busy = false;
                 self.state.toast = Some(Toast::ok(message));

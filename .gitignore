@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.log
+.env
+.DS_Store
+/screenshots/

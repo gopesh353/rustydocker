@@ -1,0 +1,351 @@
+//! Owns the Tokio runtime, the Docker connection and the request loop.
+//!
+//! Design: one background OS thread runs a multi-thread Tokio runtime. The
+//! thread blocks on a std channel of [`Request`]s; each request is handled on
+//! the runtime so slow daemon calls never block either the UI or the loop.
+//! Results come back on a std channel of [`Event`]s and wake the UI.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use bollard::Docker;
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle as TaskHandle;
+
+use crate::command::{
+    Event, ImageAction, InspectTarget, NetworkAction, PruneKind, Request, VolumeAction, Wake,
+};
+use crate::error::DockerError;
+use crate::types::Panel;
+use crate::{compose, containers, images, logs, networks, stats, volumes};
+
+/// Cheap clone-free sender/receiver pair for the UI thread.
+pub struct ServiceHandle {
+    pub tx: Sender<Request>,
+    pub rx: Receiver<Event>,
+    _thread: Option<JoinHandle<()>>,
+}
+
+impl ServiceHandle {
+    pub fn send(&self, request: Request) {
+        let _ = self.tx.send(request);
+    }
+
+    /// Non-blocking drain helper; call once per frame.
+    pub fn try_recv(&self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Request::Shutdown);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct EventSink {
+    tx: Arc<Mutex<Sender<Event>>>,
+    wake: Wake,
+}
+
+impl EventSink {
+    pub(crate) fn send(&self, event: Event) {
+        let delivered = self
+            .tx
+            .lock()
+            .map(|tx| tx.send(event).is_ok())
+            .unwrap_or(false);
+        if delivered {
+            (self.wake)();
+        }
+    }
+}
+
+struct Service {
+    docker: Docker,
+    sink: EventSink,
+    rt: tokio::runtime::Handle,
+    logs_task: Mutex<Option<TaskHandle<()>>>,
+    stats_task: Mutex<Option<TaskHandle<()>>>,
+}
+
+/// Start the Docker service. Returns immediately; connection errors arrive as
+/// [`Event::Disconnected`].
+pub fn spawn(socket: Option<PathBuf>, wake: Wake) -> ServiceHandle {
+    let (tx, rx) = mpsc::channel::<Request>();
+    let (event_tx, event_rx) = mpsc::channel::<Event>();
+    let sink = EventSink {
+        tx: Arc::new(Mutex::new(event_tx)),
+        wake,
+    };
+
+    let thread = std::thread::Builder::new()
+        .name("docker-service".to_owned())
+        .spawn(move || service_thread(socket, rx, sink));
+
+    match thread {
+        Ok(_thread) => ServiceHandle {
+            tx,
+            rx: event_rx,
+            _thread: None,
+        },
+        Err(err) => {
+            // Extremely unlikely; surface it through the same event channel.
+            let (event_tx, event_rx) = mpsc::channel();
+            let _ = event_tx.send(Event::Disconnected {
+                reason: format!("could not start docker-service thread: {err}"),
+            });
+            ServiceHandle {
+                tx,
+                rx: event_rx,
+                _thread: None,
+            }
+        }
+    }
+}
+
+fn service_thread(socket: Option<PathBuf>, requests: Receiver<Request>, sink: EventSink) {
+    let rt = match Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            sink.send(Event::Disconnected {
+                reason: format!("could not start async runtime: {err}"),
+            });
+            return;
+        }
+    };
+
+    let docker = match make_docker(socket.as_deref()) {
+        Ok(docker) => docker,
+        Err(err) => {
+            sink.send(Event::Disconnected {
+                reason: err.message(),
+            });
+            return;
+        }
+    };
+
+    let engine = rt
+        .block_on(async { docker.version().await })
+        .ok()
+        .and_then(|v| v.version)
+        .unwrap_or_else(|| "unknown".to_owned());
+    sink.send(Event::Connected { engine });
+
+    let service = Arc::new(Service {
+        docker,
+        sink,
+        rt: rt.handle().clone(),
+        logs_task: Mutex::new(None),
+        stats_task: Mutex::new(None),
+    });
+
+    while let Ok(request) = requests.recv() {
+        if matches!(request, Request::Shutdown) {
+            break;
+        }
+        service.dispatch(request);
+    }
+
+    service.stop_logs();
+    service.stop_stats();
+    rt.shutdown_timeout(Duration::from_millis(250));
+}
+
+fn make_docker(socket: Option<&Path>) -> Result<Docker, DockerError> {
+    match socket {
+        Some(path) => {
+            let mut path = path.to_string_lossy().into_owned();
+            if !path.contains("://") {
+                path = format!("unix://{path}");
+            }
+            Docker::connect_with_unix(&path, 120, bollard::API_DEFAULT_VERSION)
+                .map_err(|err| DockerError::Connect(err.to_string()))
+        }
+        None => Docker::connect_with_local_defaults()
+            .map_err(|err| DockerError::Connect(err.to_string())),
+    }
+}
+
+impl Service {
+    fn dispatch(self: &Arc<Self>, request: Request) {
+        let service = Arc::clone(self);
+        self.rt.spawn(async move {
+            service.handle(request).await;
+        });
+    }
+
+    async fn handle(self: Arc<Self>, request: Request) {
+        match request {
+            Request::Refresh(panel) => self.refresh(panel).await,
+            Request::WatchLogs { container, opts } => {
+                self.stop_logs();
+                let service = Arc::clone(&self);
+                let handle = self.rt.spawn(async move {
+                    if let Err(err) =
+                        logs::stream(&service.docker, &container, opts, &service.sink).await
+                    {
+                        service.sink.send(Event::ActionFailed {
+                            message: err.message(),
+                        });
+                    }
+                });
+                *self.logs_task.lock().unwrap() = Some(handle);
+            }
+            Request::WatchStats { container } => {
+                self.stop_stats();
+                let service = Arc::clone(&self);
+                let handle = self.rt.spawn(async move {
+                    if let Err(err) =
+                        stats::stream(&service.docker, &container, &service.sink).await
+                    {
+                        service.sink.send(Event::ActionFailed {
+                            message: err.message(),
+                        });
+                    }
+                });
+                *self.stats_task.lock().unwrap() = Some(handle);
+            }
+            Request::StopStreams => {
+                self.stop_logs();
+                self.stop_stats();
+            }
+            Request::ContainerAction { id, action } => {
+                self.run(containers::action(&self.docker, &id, action))
+                    .await;
+            }
+            Request::ImageAction {
+                id,
+                action: ImageAction::Remove,
+            } => {
+                self.run(images::remove(&self.docker, &id)).await;
+            }
+            Request::VolumeAction {
+                name,
+                action: VolumeAction::Remove,
+            } => {
+                self.run(volumes::remove(&self.docker, &name)).await;
+            }
+            Request::NetworkAction {
+                id,
+                action: NetworkAction::Remove,
+            } => {
+                self.run(networks::remove(&self.docker, &id)).await;
+            }
+            Request::Prune(kind) => {
+                let result = match kind {
+                    PruneKind::Containers => containers::prune(&self.docker).await,
+                    PruneKind::Images => images::prune(&self.docker).await,
+                    PruneKind::Volumes => volumes::prune(&self.docker).await,
+                    PruneKind::Networks => networks::prune(&self.docker).await,
+                    PruneKind::All => {
+                        let mut messages = Vec::new();
+                        let mut failure = None;
+                        for result in [
+                            containers::prune(&self.docker).await,
+                            images::prune(&self.docker).await,
+                            volumes::prune(&self.docker).await,
+                            networks::prune(&self.docker).await,
+                        ] {
+                            match result {
+                                Ok(message) => messages.push(message),
+                                Err(err) => {
+                                    failure = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        match failure {
+                            Some(err) => Err(err),
+                            None => Ok(messages.join("; ")),
+                        }
+                    }
+                };
+                self.finish(result);
+            }
+            Request::Inspect(target) => {
+                let result = match &target {
+                    InspectTarget::Container(id) => containers::inspect(&self.docker, id).await,
+                    InspectTarget::Image(id) => images::inspect(&self.docker, id).await,
+                    InspectTarget::Volume(name) => volumes::inspect(&self.docker, name).await,
+                    InspectTarget::Network(id) => networks::inspect(&self.docker, id).await,
+                    InspectTarget::Project(name) => compose::inspect(&self.docker, name).await,
+                };
+                match result {
+                    Ok(json) => self.sink.send(Event::Inspect { target, json }),
+                    Err(err) => self.sink.send(Event::ActionFailed {
+                        message: err.message(),
+                    }),
+                }
+            }
+            Request::ImageLayers(image) => match images::layers(&self.docker, &image).await {
+                Ok(layers) => self.sink.send(Event::Layers { image, layers }),
+                Err(err) => self.sink.send(Event::ActionFailed {
+                    message: err.message(),
+                }),
+            },
+            Request::ComposeAction { project, action } => {
+                self.run(compose::action(&self.docker, &project, action))
+                    .await;
+            }
+            Request::RunCustom { container, command } => {
+                self.run(compose::run_custom(&container, &command)).await;
+            }
+            Request::OpenProject(path) => {
+                self.sink.send(Event::ActionFailed {
+                    message: format!("opening project {} is not implemented (W5)", path.display()),
+                });
+            }
+            Request::Shutdown => {}
+        }
+    }
+
+    /// Wrap a mutating future with Busy events and a toast result.
+    async fn run(&self, operation: impl std::future::Future<Output = Result<String, DockerError>>) {
+        self.sink.send(Event::Busy(true));
+        let result = operation.await;
+        self.finish(result);
+        self.sink.send(Event::Busy(false));
+    }
+
+    fn finish(&self, result: Result<String, DockerError>) {
+        match result {
+            Ok(message) => self.sink.send(Event::ActionDone { message }),
+            Err(err) => self.sink.send(Event::ActionFailed {
+                message: err.message(),
+            }),
+        }
+    }
+
+    async fn refresh(&self, panel: Panel) {
+        let result = match panel {
+            Panel::Containers => containers::list(&self.docker).await.map(Event::Containers),
+            Panel::Images => images::list(&self.docker).await.map(Event::Images),
+            Panel::Volumes => volumes::list(&self.docker).await.map(Event::Volumes),
+            Panel::Networks => networks::list(&self.docker).await.map(Event::Networks),
+            Panel::Projects => compose::list(&self.docker).await.map(Event::Projects),
+        };
+        match result {
+            Ok(event) => self.sink.send(event),
+            Err(err) => self.sink.send(Event::ActionFailed {
+                message: err.message(),
+            }),
+        }
+    }
+
+    fn stop_logs(&self) {
+        if let Some(handle) = self.logs_task.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+
+    fn stop_stats(&self) {
+        if let Some(handle) = self.stats_task.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+}

@@ -170,13 +170,16 @@ pub fn sparkline(ui: &mut Ui, height: f32, values: &[f32], max: f32, color: Colo
 
 /// Char-safe truncation with an ellipsis for dense rows.
 pub fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
     if max_chars == 0 {
         return String::new();
     }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    // Find the byte index just past the max_chars-th character.
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => {
+            let mut out = text[..idx].to_owned();
+            out.push('…');
+            out
+        }
+        None => text.to_owned(),
+    }
 }

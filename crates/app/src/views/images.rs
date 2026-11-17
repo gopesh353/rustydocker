@@ -97,6 +97,7 @@ impl PanelView for ImagesView {
         if let Some(id) = clicked {
             self.layers_for = None;
             self.selected = Some(id);
+            state.layers = None;
         }
     }
 
@@ -161,7 +162,7 @@ impl PanelView for ImagesView {
         let layers = state
             .layers
             .as_ref()
-            .filter(|layers| layers.image == image.id || image.id.ends_with(&layers.image));
+            .filter(|layers| layers.image == image.id);
         match layers {
             Some(layers) if !layers.layers.is_empty() => {
                 section(ui, "LAYERS");

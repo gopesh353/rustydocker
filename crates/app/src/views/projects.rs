@@ -440,6 +440,7 @@ impl ProjectsView {
                 let commands: Vec<(String, String)> = state
                     .config
                     .commands_for_panel("containers")
+                    .filter(|command| command.validate().is_ok())
                     .map(|command| (command.name.clone(), command.command.clone()))
                     .collect();
                 if !commands.is_empty() {

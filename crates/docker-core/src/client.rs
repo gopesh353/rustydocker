@@ -31,7 +31,9 @@ pub struct ServiceHandle {
 
 impl ServiceHandle {
     pub fn send(&self, request: Request) {
-        let _ = self.tx.send(request);
+        if self.tx.send(request).is_err() {
+            tracing::warn!("docker-service request channel closed; dropping request");
+        }
     }
 
     /// Non-blocking drain helper; call once per frame.
@@ -71,6 +73,7 @@ struct Service {
     rt: tokio::runtime::Handle,
     logs_task: Mutex<Option<TaskHandle<()>>>,
     stats_task: Mutex<Option<TaskHandle<()>>>,
+    busy: std::sync::atomic::AtomicUsize,
 }
 
 /// Start the Docker service. Returns immediately; connection errors arrive as
@@ -142,6 +145,7 @@ fn service_thread(socket: Option<PathBuf>, requests: Receiver<Request>, sink: Ev
         rt: rt.handle().clone(),
         logs_task: Mutex::new(None),
         stats_task: Mutex::new(None),
+        busy: std::sync::atomic::AtomicUsize::new(0),
     });
 
     while let Ok(request) = requests.recv() {
@@ -307,10 +311,23 @@ impl Service {
 
     /// Wrap a mutating future with Busy events and a toast result.
     async fn run(&self, operation: impl std::future::Future<Output = Result<String, DockerError>>) {
-        self.sink.send(Event::Busy(true));
+        use std::sync::atomic::Ordering;
+        if self.busy.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.sink.send(Event::Busy(true));
+        }
+        // RAII guard so Busy(false) fires even if the future panics.
+        struct BusyGuard<'a>(&'a std::sync::atomic::AtomicUsize, &'a EventSink);
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                use std::sync::atomic::Ordering;
+                if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    self.1.send(Event::Busy(false));
+                }
+            }
+        }
+        let _guard = BusyGuard(&self.busy, &self.sink);
         let result = operation.await;
         self.finish(result);
-        self.sink.send(Event::Busy(false));
     }
 
     fn finish(&self, result: Result<String, DockerError>) {

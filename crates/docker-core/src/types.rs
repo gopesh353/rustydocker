@@ -149,7 +149,11 @@ pub struct ContainerSummary {
 
 impl ContainerSummary {
     pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
+        let mut end = self.id.len().min(12);
+        while end > 0 && !self.id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.id[..end]
     }
 
     pub fn display_name(&self) -> &str {
@@ -179,7 +183,11 @@ pub struct ImageSummary {
 impl ImageSummary {
     pub fn short_id(&self) -> &str {
         let id = self.id.trim_start_matches("sha256:");
-        &id[..id.len().min(12)]
+        let mut end = id.len().min(12);
+        while end > 0 && !id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &id[..end]
     }
 
     pub fn display_name(&self) -> &str {
@@ -224,7 +232,11 @@ pub struct NetworkSummary {
 
 impl NetworkSummary {
     pub fn short_id(&self) -> &str {
-        &self.id[..self.id.len().min(12)]
+        let mut end = self.id.len().min(12);
+        while end > 0 && !self.id.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.id[..end]
     }
 }
 

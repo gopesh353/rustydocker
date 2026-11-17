@@ -186,6 +186,10 @@ impl PanelView for ContainersView {
             return;
         };
 
+        if self.tab != detail::DetailTab::Stats {
+            state.stats_container = None;
+        }
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(container.display_name())

@@ -495,6 +495,7 @@ impl RustyDocker {
             .state
             .config
             .commands_for_panel(panel_key)
+            .filter(|command| command.validate().is_ok())
             .map(|command| (command.name.clone(), command.command.clone()))
             .collect();
         let container = self.views.selected_container_id();

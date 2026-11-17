@@ -7,6 +7,14 @@ use ui_kit::theme;
 use crate::state::AppState;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, target: InspectTarget, out: &mut Vec<Request>) {
+    let expected_title = format!("{} {}", target.kind(), target.id());
+    if let Some(view) = &state.inspect
+        && view.title != expected_title
+    {
+        state.inspect = None;
+        state.inspect_search.clear();
+    }
+
     ui.horizontal(|ui| {
         if ui.button("load").clicked() {
             out.push(Request::Inspect(target.clone()));

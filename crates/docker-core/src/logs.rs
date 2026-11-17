@@ -20,6 +20,8 @@ use crate::types::{LogLine, LogOptions, LogStream};
 const BATCH_LINES: usize = 200;
 /// Maximum time a line waits before it is sent to the UI.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Maximum bytes buffered for a single partial (newline-less) line.
+const MAX_PENDING_LINE: usize = 1024 * 1024; // 1 MiB
 
 pub(crate) async fn stream(
     docker: &Docker,
@@ -78,6 +80,17 @@ pub(crate) async fn stream(
                     let line = pending[..index].trim_end_matches('\r').to_owned();
                     pending.drain(..=index);
                     push_line(&mut batch, stream_kind, line);
+                }
+
+                if pending.len() > MAX_PENDING_LINE {
+                    // Drain from the front to stay under the cap; the truncated
+                    // tail is dropped rather than growing without bound. The
+                    // drain point must land on a UTF-8 char boundary.
+                    let mut excess = pending.len() - MAX_PENDING_LINE;
+                    while excess > 0 && !pending.is_char_boundary(excess) {
+                        excess -= 1;
+                    }
+                    pending.drain(..excess);
                 }
 
                 if batch.len() >= BATCH_LINES {

@@ -124,7 +124,11 @@ fn prune_message(response: &ImagePruneResponse) -> String {
 
 fn short_id(id: &str) -> &str {
     let id = id.trim_start_matches("sha256:");
-    &id[..id.len().min(12)]
+    let mut end = id.len().min(12);
+    while end > 0 && !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &id[..end]
 }
 
 fn human_size(bytes: i64) -> String {

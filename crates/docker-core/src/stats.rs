@@ -1,5 +1,7 @@
 //! 1 Hz stats streaming. OWNER: worker W1 (Phase 1).
 
+use std::time::Duration;
+
 use bollard::Docker;
 use bollard::models::ContainerStatsResponse;
 use bollard::query_parameters::StatsOptionsBuilder;
@@ -15,20 +17,45 @@ pub(crate) async fn stream(
     container: &str,
     sink: &EventSink,
 ) -> Result<(), DockerError> {
-    let options = StatsOptionsBuilder::new()
-        .stream(true)
-        .one_shot(false)
-        .build();
-    let mut stream = docker.stats(container, Some(options));
+    const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+    let mut failures: u32 = 0;
 
-    while let Some(item) = stream.next().await {
-        let response = item.map_err(DockerError::api)?;
-        sink.send(Event::Stats {
-            container: container.to_owned(),
-            stats: map_stats(&response),
-        });
+    loop {
+        let options = StatsOptionsBuilder::new()
+            .stream(true)
+            .one_shot(false)
+            .build();
+        let mut stream = docker.stats(container, Some(options));
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(response) => {
+                    failures = 0;
+                    sink.send(Event::Stats {
+                        container: container.to_owned(),
+                        stats: map_stats(&response),
+                    });
+                }
+                Err(err) => {
+                    failures += 1;
+                    tracing::warn!(
+                        "stats stream for {container} failed ({failures}/{MAX_CONSECUTIVE_FAILURES}): {err}"
+                    );
+                    if failures >= MAX_CONSECUTIVE_FAILURES {
+                        return Err(DockerError::api(err));
+                    }
+                    // Brief backoff, then rebuild the stream.
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(failures))).await;
+                    break;
+                }
+            }
+        }
+        // If the inner loop ended without hitting MAX failures and without
+        // us returning, the stream closed cleanly (e.g. container stopped);
+        // stop rather than spin.
+        if failures == 0 {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 fn map_stats(response: &ContainerStatsResponse) -> ContainerStats {

@@ -103,7 +103,11 @@ impl PanelView for VolumesView {
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
         let Some(selected) = self.selected.clone() else {
-            empty_state(ui, "no volume selected", "j/k to move · d remove");
+            empty_state(
+                ui,
+                "no volume selected",
+                "click a volume on the left to inspect or remove",
+            );
             return;
         };
         let Some(volume) = state.volumes.iter().find(|v| v.name == selected).cloned() else {
@@ -194,7 +198,7 @@ impl PanelView for VolumesView {
     }
 
     fn hint(&self) -> &'static str {
-        "j/k move · d remove · i inspect · / filter"
+        "click rows to select · buttons above act on the selection · / filter"
     }
 
     fn clear_selection(&mut self) {

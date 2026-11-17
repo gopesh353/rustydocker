@@ -32,14 +32,15 @@ mkdir -p "$DIST_DIR"
 install -m 755 "$RELEASE_BIN" "$APPDIR/usr/bin/rustydocker"
 install -m 644 "${ROOT_DIR}/rustydocker.desktop" "$APPDIR/usr/share/applications/rustydocker.desktop"
 install -m 644 "${ROOT_DIR}/assets/rustydocker.appdata.xml" "$APPDIR/usr/share/metainfo/rustydocker.appdata.xml"
-install -m 644 "${ROOT_DIR}/assets/rustydocker.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/rustydocker.svg"
+install -m 644 "${ROOT_DIR}/assets/rustydocker-appicon.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/rustydocker.svg"
+install -m 644 "${ROOT_DIR}/assets/rustydocker.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/rustydocker-symbolic.svg"
 if [[ -f "${ROOT_DIR}/assets/rustydocker.png" ]]; then
   install -m 644 "${ROOT_DIR}/assets/rustydocker.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/rustydocker.png"
 fi
 
 # AppImage root requirements
 cp "${ROOT_DIR}/rustydocker.desktop" "$APPDIR/rustydocker.desktop"
-cp "${ROOT_DIR}/assets/rustydocker.svg" "$APPDIR/rustydocker.svg"
+cp "${ROOT_DIR}/assets/rustydocker-appicon.svg" "$APPDIR/rustydocker.svg"
 if [[ -f "${ROOT_DIR}/assets/rustydocker.png" ]]; then
   cp "${ROOT_DIR}/assets/rustydocker.png" "$APPDIR/rustydocker.png"
   ln -sf "rustydocker.png" "$APPDIR/.DirIcon"

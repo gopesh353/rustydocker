@@ -1,0 +1,78 @@
+# Builds the release binary and AppImage, then publishes them to GitHub Releases.
+# Trigger: push a version tag (e.g. v0.1.0).
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    name: Build AppImage (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+        # No system packages needed: the dependency tree is pure Rust.
+        # X11/Wayland/GL libraries are dlopen'd at runtime and exist on
+        # any desktop distro, so they are not bundled or required here.
+
+      - name: Build AppImage
+        run: ./scripts/build-appimage.sh
+
+      - name: Smoke test AppImage metadata
+        run: |
+          # Must be a real ELF binary, not an HTML error page
+          head -c 4 dist/RustyDocker-x86_64.AppImage | grep -q $'\x7fELF'
+          test -x dist/RustyDocker-x86_64.AppImage
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum RustyDocker-x86_64.AppImage > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RustyDocker ${{ github.ref_name }}
+          body: |
+            ## RustyDocker ${{ github.ref_name }}
+
+            A fast, minimalist Docker UI built in Rust with egui.
+
+            ### Install
+            ```bash
+            chmod +x RustyDocker-x86_64.AppImage
+            ./RustyDocker-x86_64.AppImage
+            ```
+
+            See the [README](https://github.com/${{ github.repository }}#readme) for
+            keybindings, configuration, and building from source.
+          files: |
+            dist/RustyDocker-x86_64.AppImage
+            dist/SHA256SUMS
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}

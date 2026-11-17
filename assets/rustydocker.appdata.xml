@@ -13,7 +13,7 @@
     </p>
   </description>
   <launchable type="desktop-id">rustydocker.desktop</launchable>
-  <url type="homepage">https://github.com/rustydocker/rustydocker</url>
+  <url type="homepage">https://github.com/gopesh353/rustydocker</url>
   <provides>
     <binary>rustydocker</binary>
   </provides>

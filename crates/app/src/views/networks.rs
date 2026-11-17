@@ -99,7 +99,11 @@ impl PanelView for NetworksView {
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
         let Some(selected) = self.selected.clone() else {
-            empty_state(ui, "no network selected", "j/k to move · d remove");
+            empty_state(
+                ui,
+                "no network selected",
+                "click a network on the left to inspect or remove",
+            );
             return;
         };
         let Some(network) = state.networks.iter().find(|n| n.id == selected).cloned() else {
@@ -205,7 +209,7 @@ impl PanelView for NetworksView {
     }
 
     fn hint(&self) -> &'static str {
-        "j/k move · d remove · i inspect · / filter"
+        "click rows to select · buttons above act on the selection · / filter"
     }
 
     fn clear_selection(&mut self) {

@@ -9,6 +9,7 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="${PREFIX}/bin"
 APP_DIR="${PREFIX}/share/applications"
 ICON_DIR="${PREFIX}/share/icons/hicolor/scalable/apps"
+ICON_DIR_256="${PREFIX}/share/icons/hicolor/256x256/apps"
 
 usage() {
   cat <<EOF
@@ -38,6 +39,7 @@ while [[ $# -gt 0 ]]; do
       BIN_DIR="${PREFIX}/bin"
       APP_DIR="${PREFIX}/share/applications"
       ICON_DIR="${PREFIX}/share/icons/hicolor/scalable/apps"
+      ICON_DIR_256="${PREFIX}/share/icons/hicolor/256x256/apps"
       shift 2
       ;;
     --uninstall)
@@ -65,6 +67,8 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   rm -f "${BIN_DIR}/rustydocker"
   rm -f "${APP_DIR}/rustydocker.desktop"
   rm -f "${ICON_DIR}/rustydocker.svg"
+  rm -f "${ICON_DIR}/rustydocker-symbolic.svg"
+  rm -f "${ICON_DIR_256}/rustydocker.png"
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${APP_DIR}" 2>/dev/null || true
   fi
@@ -85,11 +89,13 @@ if [[ ! -f "$TARGET_BIN" || "$FORCE_BUILD" -eq 1 ]]; then
 fi
 
 echo "==> Installing RustyDocker to ${PREFIX}..."
-mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}"
+mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_DIR}" "${ICON_DIR_256}"
 
 install -m 755 "${TARGET_BIN}" "${BIN_DIR}/rustydocker"
 install -m 644 "${ROOT_DIR}/rustydocker.desktop" "${APP_DIR}/rustydocker.desktop"
-install -m 644 "${ROOT_DIR}/assets/rustydocker.svg" "${ICON_DIR}/rustydocker.svg"
+install -m 644 "${ROOT_DIR}/assets/rustydocker-appicon.svg" "${ICON_DIR}/rustydocker.svg"
+install -m 644 "${ROOT_DIR}/assets/rustydocker.svg" "${ICON_DIR}/rustydocker-symbolic.svg"
+install -m 644 "${ROOT_DIR}/assets/rustydocker.png" "${ICON_DIR_256}/rustydocker.png"
 
 # Update desktop and icon databases if tools are present
 if command -v update-desktop-database >/dev/null 2>&1; then

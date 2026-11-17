@@ -30,7 +30,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([960.0, 560.0])
-            .with_title("rustydocker"),
+            .with_title("rustydocker")
+            .with_icon(load_window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -86,4 +87,19 @@ fn print_help() {
          \x20 -h, --help           Print help\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// Embedded window icon so the taskbar/dock shows the RustyDocker glyph.
+/// The `.desktop` file only styles the launcher — the running window needs
+/// an icon passed to the viewport builder.
+fn load_window_icon() -> egui::IconData {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/rustydocker.png");
+    let decoded =
+        image::load_from_memory(ICON_PNG).expect("embedded RustyDocker icon is a valid PNG");
+    let rgba = decoded.to_rgba8();
+    egui::IconData {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.into_raw().into(),
+    }
 }

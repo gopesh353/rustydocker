@@ -5,3 +5,6 @@
 .DS_Store
 /screenshots/
 /dist/
+/.native-libs/
+/.freebuff/
+*.AppImage

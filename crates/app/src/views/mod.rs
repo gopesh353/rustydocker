@@ -108,7 +108,7 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
 pub fn filter_box(ui: &mut Ui, state: &mut AppState) {
     let response = ui.add(
         egui::TextEdit::singleline(&mut state.filter)
-            .hint_text("filter   /")
+            .hint_text("filter…")
             .desired_width(f32::INFINITY),
     );
     if state.focus_filter {
@@ -140,9 +140,9 @@ pub fn relative_age(unix_seconds: i64) -> String {
 pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(48.0);
-        ui.label(RichText::new(title).color(theme::MUTED).size(13.0));
-        ui.add_space(4.0);
-        ui.label(RichText::new(hint).color(theme::MUTED).small());
+        ui.label(RichText::new(title).color(theme::TEXT_SECONDARY).size(14.0));
+        ui.add_space(6.0);
+        ui.label(RichText::new(hint).color(theme::MUTED).size(12.0));
     });
 }
 

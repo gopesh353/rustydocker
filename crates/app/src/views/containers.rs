@@ -171,7 +171,7 @@ impl PanelView for ContainersView {
             empty_state(
                 ui,
                 "no container selected",
-                "j/k to move · m logs · a attach · s start/stop · E shell",
+                "click a container on the left to see logs, stats and inspect",
             );
             return;
         };
@@ -186,6 +186,7 @@ impl PanelView for ContainersView {
             return;
         };
 
+        ui.add_space(2.0);
         if self.tab != detail::DetailTab::Stats {
             state.stats_container = None;
         }
@@ -409,7 +410,7 @@ impl PanelView for ContainersView {
     }
 
     fn hint(&self) -> &'static str {
-        "s start/stop · r restart · p pause · d remove · m logs · a attach · E shell · w open · / filter"
+        "click rows to select · buttons above act on the selection · / filter"
     }
 
     fn clear_selection(&mut self) {

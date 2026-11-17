@@ -194,7 +194,7 @@ impl PanelView for ProjectsView {
             empty_state(
                 ui,
                 "no project selected",
-                "j/k to move · U up project · D down project · i inspect",
+                "click a project on the left, then a service to act on it",
             );
             return;
         }
@@ -378,7 +378,7 @@ impl PanelView for ProjectsView {
     }
 
     fn hint(&self) -> &'static str {
-        "u/U up service/project · d/D stop/down · r restart · m logs · i inspect · / filter"
+        "click projects/services to focus · buttons act on the selection · / filter"
     }
 
     fn clear_selection(&mut self) {

@@ -103,7 +103,11 @@ impl PanelView for ImagesView {
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
         let Some(selected) = self.selected.clone() else {
-            empty_state(ui, "no image selected", "j/k to move · d remove");
+            empty_state(
+                ui,
+                "no image selected",
+                "click an image on the left to inspect or remove",
+            );
             return;
         };
         let Some(image) = state.images.iter().find(|i| i.id == selected).cloned() else {
@@ -243,7 +247,7 @@ impl PanelView for ImagesView {
     }
 
     fn hint(&self) -> &'static str {
-        "j/k move · d remove · i inspect · / filter"
+        "click rows to select · buttons above act on the selection · / filter"
     }
 
     fn clear_selection(&mut self) {

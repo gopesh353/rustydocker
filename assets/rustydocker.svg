@@ -1,52 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="RustyDocker symbolic monochrome tray icon">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#141822"/>
-      <stop offset="100%" stop-color="#0b0e14"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#22c55e"/>
-    </linearGradient>
-    <linearGradient id="box" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#3b82f6"/>
-      <stop offset="100%" stop-color="#1d4ed8"/>
-    </linearGradient>
-    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
-      <feDropShadow dx="0" dy="16" stdDeviation="24" flood-color="#000" flood-opacity="0.5"/>
-    </filter>
+    <mask id="rdSymCutoutMask">
+      <rect x="0" y="0" width="64" height="64" fill="#FFFFFF" />
+      <!-- Transparent Eye Cutout -->
+      <circle cx="47" cy="36.5" r="2.2" fill="#000000" />
+      <!-- Transparent Separation Halo Around Rust Gear -->
+      <circle cx="49" cy="48" r="14" fill="#000000" />
+    </mask>
   </defs>
 
-  <!-- Base rounded icon plate -->
-  <rect x="32" y="32" width="448" height="448" rx="96" fill="url(#bg)" stroke="#222b3d" stroke-width="8" filter="url(#shadow)"/>
+  <!-- Container Grid (3 + 5 Blocks) -->
+  <g fill="currentColor">
+    <!-- Top Row -->
+    <rect x="18" y="13" width="7" height="7" rx="1.5" />
+    <rect x="28" y="13" width="7" height="7" rx="1.5" />
+    <rect x="38" y="13" width="7" height="7" rx="1.5" />
 
-  <!-- Top bar dots -->
-  <circle cx="96" cy="88" r="10" fill="#ef4444" opacity="0.8"/>
-  <circle cx="128" cy="88" r="10" fill="#eab308" opacity="0.8"/>
-  <circle cx="160" cy="88" r="10" fill="#22c55e" opacity="0.8"/>
-
-  <!-- Docker cargo blocks (container grid) -->
-  <g transform="translate(116, 140)">
-    <!-- Top row -->
-    <rect x="56" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
-    <rect x="116" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
-    <rect x="176" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
-
-    <!-- Middle row -->
-    <rect x="0" y="50" width="48" height="40" rx="8" fill="#38bdf8"/>
-    <rect x="56" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
-    <rect x="116" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
-    <rect x="176" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
-    <rect x="232" y="50" width="48" height="40" rx="8" fill="#38bdf8"/>
-
-    <!-- Whale body curve / Hull base -->
-    <path d="M -16 102 C -16 102, 12 186, 140 186 C 268 186, 296 120, 296 102 Z" fill="url(#accent)"/>
-    <circle cx="250" cy="126" r="8" fill="#0b0e14"/>
+    <!-- Bottom Row -->
+    <rect x="8" y="22" width="7" height="7" rx="1.5" />
+    <rect x="18" y="22" width="7" height="7" rx="1.5" />
+    <rect x="28" y="22" width="7" height="7" rx="1.5" />
+    <rect x="38" y="22" width="7" height="7" rx="1.5" />
+    <rect x="48" y="22" width="7" height="7" rx="1.5" />
   </g>
 
-  <!-- Rust cogwheel accent badge on bottom right -->
-  <g transform="translate(340, 340)">
-    <circle cx="40" cy="40" r="42" fill="#181d28" stroke="#38bdf8" stroke-width="4"/>
-    <text x="40" y="49" font-family="monospace, monospace" font-size="28" font-weight="900" fill="#38bdf8" text-anchor="middle">rd</text>
+  <!-- Whale Hull with Masked Eye & Gear Halo -->
+  <path d="M 6 32 L 56 32 C 53 43, 43 49, 29 49 C 17 49, 9 43, 6 32 Z" fill="currentColor" mask="url(#rdSymCutoutMask)" />
+
+  <!-- Bold Rust Cogwheel Badge (centered at 49, 48) -->
+  <g fill="currentColor">
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(0 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(45 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(90 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(135 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(180 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(225 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(270 49 48)" />
+    <rect x="47.5" y="36.2" width="3" height="3.2" rx="0.7" transform="rotate(315 49 48)" />
   </g>
+  <circle cx="49" cy="48" r="8" fill="none" stroke="currentColor" stroke-width="3" />
 </svg>

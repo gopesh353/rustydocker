@@ -248,38 +248,56 @@ impl RustyDocker {
 
     fn tab_strip(&mut self, ui: &mut egui::Ui, out: &mut Vec<Request>) {
         egui::Panel::top("tab-strip").show(ui, |ui| {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("rustydocker").color(theme::ACCENT).strong());
-                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("⬡ RustyDocker")
+                        .color(theme::ACCENT)
+                        .strong()
+                        .size(14.0),
+                );
+                ui.add_space(12.0);
                 for panel in Panel::ALL {
                     let selected = self.state.active == panel;
-                    let label = format!("{} {}", panel.shortcut(), panel.title());
-                    if ui.selectable_label(selected, label).clicked() {
+                    let icon = match panel {
+                        Panel::Projects => "📦",
+                        Panel::Containers => "▶",
+                        Panel::Images => "💿",
+                        Panel::Volumes => "💾",
+                        Panel::Networks => "🔗",
+                    };
+                    let label = format!("{icon}  {}", panel.title());
+                    let response = ui.selectable_label(selected, RichText::new(&label).size(13.0));
+                    if response.clicked() {
                         self.state.active = panel;
                         self.state.filter.clear();
                         out.push(Request::Refresh(panel));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    // Status indicator
                     let (text, color) = if self.state.error.is_some() {
-                        ("daemon error", theme::RED)
+                        ("⬤ Error", theme::RED)
                     } else if self.state.busy {
-                        ("working", theme::YELLOW)
+                        ("◐ Working", theme::YELLOW)
                     } else if self.state.engine.is_some() {
-                        ("connected", theme::GREEN)
+                        ("⬤ Connected", theme::GREEN)
                     } else {
-                        ("connecting", theme::YELLOW)
+                        ("◐ Connecting", theme::YELLOW)
                     };
-                    ui.label(RichText::new(format!("● {text}")).color(color).small());
+                    ui.label(RichText::new(text).color(color).size(12.0));
                     if let Some(engine) = &self.state.engine {
                         ui.label(
-                            RichText::new(format!("docker {engine}"))
-                                .small()
+                            RichText::new(format!("Docker {engine}"))
+                                .size(12.0)
                                 .color(theme::MUTED),
                         );
                     }
                 });
             });
+            ui.add_space(2.0);
         });
     }
 
@@ -315,9 +333,14 @@ impl RustyDocker {
                         .color(theme::MUTED),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("? help").small().color(theme::MUTED));
+                    ui.add_space(8.0);
+                    if ui.small_button("? help").clicked() {
+                        self.state.show_help = !self.state.show_help;
+                    }
                     ui.separator();
-                    ui.label(RichText::new("F2 config").small().color(theme::MUTED));
+                    if ui.small_button("config").clicked() {
+                        self.state.show_config = !self.state.show_config;
+                    }
                     ui.separator();
                     ui.label(
                         RichText::new(self.state.screen_mode.label())
@@ -325,9 +348,15 @@ impl RustyDocker {
                             .color(theme::ACCENT),
                     );
                     ui.separator();
-                    ui.label(RichText::new("b bulk").small().color(theme::MUTED));
+                    if ui.small_button("bulk").clicked() {
+                        self.state.bulk_menu = !self.state.bulk_menu;
+                        self.state.custom_menu = false;
+                    }
                     ui.separator();
-                    ui.label(RichText::new("c cmds").small().color(theme::MUTED));
+                    if ui.small_button("cmds").clicked() {
+                        self.state.custom_menu = !self.state.custom_menu;
+                        self.state.bulk_menu = false;
+                    }
                 });
             });
         });

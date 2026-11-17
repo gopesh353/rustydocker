@@ -35,7 +35,7 @@ pub fn tab_bar(ui: &mut Ui, current: &mut DetailTab) {
         }
         ui.separator();
         ui.label(
-            egui::RichText::new("esc to clear")
+            egui::RichText::new("click a tab to switch")
                 .small()
                 .color(ui_kit::theme::MUTED),
         );

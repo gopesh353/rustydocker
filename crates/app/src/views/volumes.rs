@@ -5,7 +5,10 @@ use eframe::egui::{self, Key, RichText, Ui};
 use ui_kit::theme;
 
 use crate::state::{AppState, Confirm};
-use crate::views::{PanelView, empty_state, human_bytes, right_label, section, truncate};
+use crate::views::{
+    PanelView, empty_state, filter_box, fuzzy_match, human_bytes, preselect_for_screenshot,
+    resource_row, right_label, section, truncate,
+};
 
 #[derive(Default)]
 pub struct VolumesView {
@@ -14,13 +17,11 @@ pub struct VolumesView {
 
 impl VolumesView {
     fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a VolumeSummary> {
-        let filter = state.filter.trim().to_ascii_lowercase();
+        let filter = state.filter.trim();
         state
             .volumes
             .iter()
-            .filter(|volume| {
-                filter.is_empty() || volume.name.to_ascii_lowercase().contains(&filter)
-            })
+            .filter(|volume| fuzzy_match(&volume.name, filter))
             .collect()
     }
 
@@ -47,47 +48,57 @@ impl PanelView for VolumesView {
             section(ui, "VOLUMES");
             right_label(ui, format!("{}", state.volumes.len()));
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("filter")
-                .desired_width(f32::INFINITY),
-        );
+        filter_box(ui, state);
         ui.separator();
 
-        let selected = self.selected.clone();
         let rows = self.filtered(state);
+        if self.selected.is_none()
+            && preselect_for_screenshot()
+            && let Some(first) = rows.first()
+        {
+            self.selected = Some(first.name.clone());
+        }
+        let selected = self.selected.clone();
+        let mut clicked: Option<String> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("no volumes").small().color(theme::MUTED));
+                    empty_state(ui, "no volumes", "containers create them on first run");
                 }
                 for volume in rows {
                     let is_selected = selected.as_deref() == Some(volume.name.as_str());
-                    let label = format!(
-                        "{:<28} {:>9}",
-                        truncate(&volume.name, 28),
-                        volume
-                            .size
-                            .map(human_bytes)
-                            .unwrap_or_else(|| volume.driver.clone())
+                    let right = match volume.size {
+                        Some(size) => format!(
+                            "{} · {}",
+                            human_bytes(size),
+                            volume
+                                .ref_count
+                                .map(|count| format!("{count} in use"))
+                                .unwrap_or_else(|| "unused".to_owned())
+                        ),
+                        None => volume.driver.clone(),
+                    };
+                    let response = resource_row(
+                        ui,
+                        is_selected,
+                        &volume.name,
+                        &right,
+                        None,
+                        if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
                     );
-                    if ui
-                        .selectable_label(
-                            is_selected,
-                            RichText::new(label).color(if is_selected {
-                                theme::TEXT
-                            } else {
-                                theme::MUTED
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.selected = Some(volume.name.clone());
+                    if response.clicked() {
+                        clicked = Some(volume.name.clone());
                     }
                 }
             });
+        if let Some(name) = clicked {
+            self.selected = Some(name);
+        }
     }
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
@@ -105,8 +116,9 @@ impl PanelView for VolumesView {
             return;
         };
 
+        let title_budget = (ui.available_width() / 9.0).max(12.0) as usize;
         ui.label(
-            RichText::new(&volume.name)
+            RichText::new(truncate(&volume.name, title_budget))
                 .size(15.0)
                 .strong()
                 .color(theme::TEXT),
@@ -132,17 +144,26 @@ impl PanelView for VolumesView {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             meta(ui, "driver", &volume.driver);
-            meta(ui, "mountpoint", &volume.mountpoint);
             if let Some(scope) = &volume.scope {
                 meta(ui, "scope", scope);
             }
-            if let Some(count) = volume.ref_count {
-                meta(ui, "in use by", &format!("{count} containers"));
+            match (volume.size, volume.ref_count) {
+                (Some(size), Some(count)) => {
+                    meta(
+                        ui,
+                        "usage",
+                        &format!("{} · {count} containers", human_bytes(size)),
+                    );
+                }
+                (Some(size), None) => meta(ui, "size", &human_bytes(size)),
+                (None, Some(count)) => meta(ui, "in use by", &format!("{count} containers")),
+                (None, None) => meta(ui, "usage", "not reported by the daemon"),
             }
+            meta(ui, "mountpoint", &volume.mountpoint);
         });
     }
 
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, _out: &mut Vec<Request>) {
+    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
@@ -165,25 +186,27 @@ impl PanelView for VolumesView {
                 },
             });
         }
-        if ui.input(|i| i.key_pressed(Key::B)) {
-            state.confirm = Some(Confirm {
-                title: "Prune volumes".to_owned(),
-                body: "Remove all unused volumes?".to_owned(),
-                confirm_label: "prune".to_owned(),
-                request: Request::Prune(docker_core::PruneKind::Volumes),
-            });
+        if ui.input(|i| i.key_pressed(Key::I))
+            && let Some(name) = self.selected.clone()
+        {
+            out.push(Request::Inspect(docker_core::InspectTarget::Volume(name)));
         }
     }
 
     fn hint(&self) -> &'static str {
-        "d remove · b bulk prune · / filter"
+        "j/k move · d remove · i inspect · / filter"
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
     }
 }
 
 fn meta(ui: &mut Ui, key: &str, value: &str) {
     ui.label(RichText::new(key).small().color(theme::MUTED));
+    let budget = (ui.available_width() / 7.0).max(8.0) as usize;
     ui.label(
-        RichText::new(truncate(value, 80))
+        RichText::new(truncate(value, budget))
             .small()
             .color(theme::TEXT),
     );

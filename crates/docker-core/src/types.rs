@@ -211,7 +211,15 @@ pub struct NetworkSummary {
     pub scope: String,
     pub internal: bool,
     pub subnets: Vec<String>,
+    /// Gateways reported by IPAM (one per configured subnet).
+    pub gateways: Vec<String>,
+    /// `ipam.driver`, e.g. `default`.
+    pub ipam_driver: Option<String>,
+    /// Optional `ipam.config[].ip_range` entries.
+    pub ip_ranges: Vec<String>,
     pub containers: usize,
+    /// Names of containers attached to this network.
+    pub connected: Vec<String>,
 }
 
 impl NetworkSummary {

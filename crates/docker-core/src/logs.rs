@@ -1,21 +1,25 @@
-//! Log streaming. OWNER: worker W1 (Phase 1).
+//! Log streaming.
 //!
-//! Contract: callers push [`Event::Logs`] batches, first with `replace: true`
-//! after a tail fetch, then incrementally while following. The function returns
-//! when the stream ends or is aborted by the service.
+//! The daemon sends multiplexed frames; this module decodes them, keeps partial
+//! lines across chunks, and flushes batches at most every [`FLUSH_INTERVAL`] so
+//! the UI updates even when a container logs a line every few seconds.
+
+use std::time::Duration;
 
 use bollard::Docker;
 use bollard::query_parameters::LogsOptionsBuilder;
 use futures_util::StreamExt;
+use tokio::time::Instant;
 
 use crate::client::EventSink;
 use crate::command::Event;
 use crate::error::DockerError;
 use crate::types::{LogLine, LogOptions, LogStream};
 
-/// Batches are flushed at this many lines so the UI stays responsive while a
-/// chatty container is following.
-const BATCH_LINES: usize = 256;
+/// Maximum lines per event batch.
+const BATCH_LINES: usize = 200;
+/// Maximum time a line waits before it is sent to the UI.
+const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) async fn stream(
     docker: &Docker,
@@ -43,81 +47,156 @@ pub(crate) async fn stream(
     });
 
     let mut batch: Vec<LogLine> = Vec::with_capacity(BATCH_LINES);
-    let mut replace = false;
+    let mut pending = String::new();
+    let mut flush_at = Instant::now() + FLUSH_INTERVAL;
 
-    while let Some(item) = stream.next().await {
-        let output = item.map_err(DockerError::api)?;
-        let stream_kind = match &output {
-            bollard::container::LogOutput::StdErr { .. } => LogStream::Stderr,
-            _ => LogStream::Stdout,
-        };
-        let bytes = output.into_bytes();
-        let text = String::from_utf8_lossy(&bytes);
-        for line in text.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            if line.is_empty() {
-                continue;
+    loop {
+        let next = tokio::time::timeout_at(flush_at, stream.next()).await;
+        match next {
+            // Flush timer fired: send what we have and keep following.
+            Err(_) => {
+                if !batch.is_empty() {
+                    sink.send(Event::Logs {
+                        container: container.to_owned(),
+                        lines: std::mem::take(&mut batch),
+                        replace: false,
+                    });
+                }
+                flush_at = Instant::now() + FLUSH_INTERVAL;
             }
-            batch.push(LogLine {
-                ts: None,
-                stream: stream_kind,
-                text: strip_timestamp(line).to_owned(),
-            });
-        }
-        if batch.len() >= BATCH_LINES {
-            sink.send(Event::Logs {
-                container: container.to_owned(),
-                lines: std::mem::take(&mut batch),
-                replace,
-            });
-            replace = false;
+            Ok(None) => break,
+            Ok(Some(Err(err))) => return Err(DockerError::api(err)),
+            Ok(Some(Ok(output))) => {
+                let stream_kind = match &output {
+                    bollard::container::LogOutput::StdErr { .. } => LogStream::Stderr,
+                    _ => LogStream::Stdout,
+                };
+                let bytes = output.into_bytes();
+                pending.push_str(&String::from_utf8_lossy(&bytes));
+
+                while let Some(index) = pending.find('\n') {
+                    let line = pending[..index].trim_end_matches('\r').to_owned();
+                    pending.drain(..=index);
+                    push_line(&mut batch, stream_kind, line);
+                }
+
+                if batch.len() >= BATCH_LINES {
+                    sink.send(Event::Logs {
+                        container: container.to_owned(),
+                        lines: std::mem::take(&mut batch),
+                        replace: false,
+                    });
+                    flush_at = Instant::now() + FLUSH_INTERVAL;
+                }
+            }
         }
     }
 
+    // A last partial line without a trailing newline is still a log line.
+    if !pending.trim_end_matches('\r').is_empty() {
+        push_line(
+            &mut batch,
+            LogStream::Stdout,
+            pending.trim_end_matches('\r').to_owned(),
+        );
+    }
     if !batch.is_empty() {
         sink.send(Event::Logs {
             container: container.to_owned(),
             lines: batch,
-            replace,
+            replace: false,
         });
     }
     Ok(())
 }
 
-/// The daemon prefixes `2024-01-02T03:04:05.678901234Z ` when timestamps are
-/// on. Keep the clock time, drop the date and the fractional seconds.
-fn strip_timestamp(line: &str) -> &str {
+fn push_line(batch: &mut Vec<LogLine>, stream: LogStream, line: String) {
+    let (ts, text) = split_timestamp(&line);
+    batch.push(LogLine {
+        ts,
+        stream,
+        text: text.to_owned(),
+    });
+}
+
+/// Split the daemon's optional RFC3339 prefix from a log line.
+fn split_timestamp(line: &str) -> (Option<i64>, &str) {
     let Some((token, rest)) = line.split_once(' ') else {
-        return line;
+        return (None, line);
     };
-    let is_rfc3339 = token.len() >= 20
-        && token.as_bytes().get(4) == Some(&b'-')
-        && token.as_bytes().get(10) == Some(&b'T')
-        && token.ends_with('Z');
-    if !is_rfc3339 {
-        return line;
+    match parse_rfc3339_nanos(token) {
+        Some(nanos) => (Some(nanos), rest),
+        None => (None, line),
     }
-    match token.get(11..19) {
-        Some(_) => rest,
-        None => line,
+}
+
+/// Minimal `YYYY-MM-DDTHH:MM:SS[.fraction]Z` parser, no external date crate.
+fn parse_rfc3339_nanos(token: &str) -> Option<i64> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 20
+        || bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'T')
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+        || !token.ends_with('Z')
+    {
+        return None;
     }
+    let year: i64 = token.get(0..4)?.parse().ok()?;
+    let month: u32 = token.get(5..7)?.parse().ok()?;
+    let day: u32 = token.get(8..10)?.parse().ok()?;
+    let hour: i64 = token.get(11..13)?.parse().ok()?;
+    let minute: i64 = token.get(14..16)?.parse().ok()?;
+    let second: i64 = token.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let fraction = token.get(19..token.len() - 1).unwrap_or("");
+    let nanos: i64 = if let Some(digits) = fraction.strip_prefix('.') {
+        let digits: String = digits.chars().take(9).collect();
+        let padded = format!("{digits:0<9}");
+        padded.parse().ok()?
+    } else {
+        0
+    };
+    let days = days_from_civil(year, month, day);
+    Some(((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000_000_000) + nanos)
+}
+
+/// Days since the Unix epoch for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let shifted_month = ((month + 9) % 12) as i64;
+    let day_of_year = (153 * shifted_month + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_timestamp;
+    use super::split_timestamp;
 
     #[test]
-    fn strips_daemon_timestamp() {
-        assert_eq!(
-            strip_timestamp("2026-11-17T00:12:43.572123456Z listening on :8080"),
-            "listening on :8080"
-        );
+    fn splits_daemon_timestamp() {
+        let (ts, text) = split_timestamp("2026-11-17T00:12:43.572123456Z listening on :8080");
+        assert!(ts.is_some(), "expected a parsed timestamp");
+        assert_eq!(text, "listening on :8080");
     }
 
     #[test]
     fn keeps_plain_lines() {
-        assert_eq!(strip_timestamp("plain payload"), "plain payload");
-        assert_eq!(strip_timestamp("no-space"), "no-space");
+        assert_eq!(split_timestamp("plain payload").0, None);
+        assert_eq!(split_timestamp("plain payload").1, "plain payload");
+        assert_eq!(split_timestamp("no-space").1, "no-space");
+    }
+
+    #[test]
+    fn does_not_mistake_other_prefixes_for_timestamps() {
+        let (ts, text) = split_timestamp("2026-11-17 00:00 something");
+        assert_eq!(ts, None);
+        assert_eq!(text, "2026-11-17 00:00 something");
     }
 }

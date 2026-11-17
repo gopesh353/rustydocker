@@ -2,14 +2,15 @@
 
 use docker_core::{
     ComposeAction, ComposeProject, ComposeService, ContainerState, InspectTarget, LogOptions,
-    Request,
+    Panel, Request,
 };
 use eframe::egui::{self, Key, RichText, Ui};
 use ui_kit::theme;
 
 use crate::state::AppState;
 use crate::views::{
-    PanelView, empty_state, right_label, section, state_color, state_dot, truncate,
+    PanelView, empty_state, filter_box, fuzzy_match, resource_row, right_label, section,
+    state_color, state_dot, truncate,
 };
 
 #[derive(Default)]
@@ -23,13 +24,11 @@ pub struct ProjectsView {
 
 impl ProjectsView {
     fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a ComposeProject> {
-        let filter = state.filter.trim().to_ascii_lowercase();
+        let filter = state.filter.trim();
         state
             .projects
             .iter()
-            .filter(|project| {
-                filter.is_empty() || project.name.to_ascii_lowercase().contains(&filter)
-            })
+            .filter(|project| fuzzy_match(&project.name, filter))
             .collect()
     }
 
@@ -105,11 +104,7 @@ impl PanelView for ProjectsView {
             section(ui, "PROJECTS");
             right_label(ui, format!("{}", state.projects.len()));
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("filter")
-                .desired_width(f32::INFINITY),
-        );
+        filter_box(ui, state);
         ui.separator();
 
         if state.projects.is_empty() {
@@ -157,22 +152,20 @@ impl PanelView for ProjectsView {
                 for project in rows {
                     let is_selected = selected.as_deref() == Some(project.name.as_str());
                     let (aggregate, detail) = Self::aggregate(project);
-                    let label = format!(
-                        "{} {:<24} {} services",
-                        state_dot(aggregate),
-                        truncate(&project.name, 24),
-                        project.services.len()
-                    );
-                    let response = ui
-                        .selectable_label(
-                            is_selected,
-                            RichText::new(label).color(if is_selected {
-                                theme::TEXT
-                            } else {
-                                theme::MUTED
-                            }),
-                        )
-                        .on_hover_text(detail);
+                    let right = format!("{} svc", project.services.len());
+                    let response = resource_row(
+                        ui,
+                        is_selected,
+                        &project.name,
+                        &right,
+                        Some(state_color(aggregate)),
+                        if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    )
+                    .on_hover_text(detail);
                     if response.clicked() {
                         if self.selected.as_deref() != Some(project.name.as_str()) {
                             self.service = None;
@@ -380,15 +373,17 @@ impl PanelView for ProjectsView {
                 .as_ref()
                 .and_then(|service| service.container_id.clone())
         {
-            out.push(Request::WatchLogs {
-                container,
-                opts: LogOptions::default(),
-            });
+            jump_to_logs(state, out, container);
         }
     }
 
     fn hint(&self) -> &'static str {
         "u/U up service/project · d/D stop/down · r restart · m logs · i inspect · / filter"
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.service = None;
     }
 }
 
@@ -396,7 +391,7 @@ impl ProjectsView {
     fn service_row(
         &mut self,
         ui: &mut Ui,
-        state: &AppState,
+        state: &mut AppState,
         out: &mut Vec<Request>,
         project: &ComposeProject,
         service: &ComposeService,
@@ -406,9 +401,10 @@ impl ProjectsView {
             .as_deref()
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        let container = container_id
+        let http_url = container_id
             .as_deref()
-            .and_then(|id| state.containers.iter().find(|container| container.id == id));
+            .and_then(|id| state.containers.iter().find(|container| container.id == id))
+            .and_then(|container| container.first_http_url());
         let running = service.state.is_running();
 
         ui.horizontal(|ui| {
@@ -460,17 +456,14 @@ impl ProjectsView {
                     });
                 }
 
-                if let Some(url) = container.and_then(|container| container.first_http_url())
+                if let Some(url) = &http_url
                     && ui.button("open").on_hover_text(url.as_str()).clicked()
                 {
                     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
                 }
 
                 if ui.button("logs").clicked() {
-                    out.push(Request::WatchLogs {
-                        container: container_id.to_owned(),
-                        opts: LogOptions::default(),
-                    });
+                    jump_to_logs(state, out, container_id.to_owned());
                 }
                 if ui.button("restart").clicked() {
                     out.push(Request::ComposeAction {
@@ -497,4 +490,15 @@ impl ProjectsView {
             });
         });
     }
+}
+
+/// Focus the containers panel on `container` and open its logs tab.
+fn jump_to_logs(state: &mut AppState, out: &mut Vec<Request>, container: String) {
+    state.active = Panel::Containers;
+    state.pending_container = Some(container.clone());
+    out.push(Request::Refresh(Panel::Containers));
+    out.push(Request::WatchLogs {
+        container,
+        opts: LogOptions::default(),
+    });
 }

@@ -5,7 +5,10 @@ use eframe::egui::{self, Key, RichText, Ui};
 use ui_kit::theme;
 
 use crate::state::{AppState, Confirm};
-use crate::views::{PanelView, empty_state, right_label, section, truncate};
+use crate::views::{
+    PanelView, empty_state, filter_box, fuzzy_match, preselect_for_screenshot, resource_row,
+    right_label, section, truncate,
+};
 
 #[derive(Default)]
 pub struct NetworksView {
@@ -14,14 +17,12 @@ pub struct NetworksView {
 
 impl NetworksView {
     fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a NetworkSummary> {
-        let filter = state.filter.trim().to_ascii_lowercase();
+        let filter = state.filter.trim();
         state
             .networks
             .iter()
             .filter(|network| {
-                filter.is_empty()
-                    || network.name.to_ascii_lowercase().contains(&filter)
-                    || network.driver.to_ascii_lowercase().contains(&filter)
+                fuzzy_match(&network.name, filter) || fuzzy_match(&network.driver, filter)
             })
             .collect()
     }
@@ -49,40 +50,51 @@ impl PanelView for NetworksView {
             section(ui, "NETWORKS");
             right_label(ui, format!("{}", state.networks.len()));
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("filter")
-                .desired_width(f32::INFINITY),
-        );
+        filter_box(ui, state);
         ui.separator();
 
-        let selected = self.selected.clone();
         let rows = self.filtered(state);
+        if self.selected.is_none()
+            && preselect_for_screenshot()
+            && let Some(first) = rows.first()
+        {
+            self.selected = Some(first.id.clone());
+        }
+        let selected = self.selected.clone();
+        let mut clicked: Option<String> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("no networks").small().color(theme::MUTED));
+                    empty_state(ui, "no networks", "compose creates one per project");
                 }
                 for network in rows {
                     let is_selected = selected.as_deref() == Some(network.id.as_str());
-                    let label = format!("{:<26} {}", truncate(&network.name, 26), network.driver);
-                    if ui
-                        .selectable_label(
-                            is_selected,
-                            RichText::new(label).color(if is_selected {
-                                theme::TEXT
-                            } else {
-                                theme::MUTED
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.selected = Some(network.id.clone());
+                    let right = if network.subnets.is_empty() {
+                        network.driver.clone()
+                    } else {
+                        format!("{} · {}", network.driver, network.subnets.len())
+                    };
+                    let response = resource_row(
+                        ui,
+                        is_selected,
+                        &network.name,
+                        &right,
+                        None,
+                        if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
+                    if response.clicked() {
+                        clicked = Some(network.id.clone());
                     }
                 }
             });
+        if let Some(id) = clicked {
+            self.selected = Some(id);
+        }
     }
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
@@ -133,13 +145,35 @@ impl PanelView for NetworksView {
             meta(ui, "scope", &network.scope);
             meta(ui, "internal", if network.internal { "yes" } else { "no" });
             meta(ui, "containers", &network.containers.to_string());
+        });
+        ui.horizontal_wrapped(|ui| {
+            if let Some(driver) = &network.ipam_driver {
+                meta(ui, "ipam", driver);
+            }
             if !network.subnets.is_empty() {
                 meta(ui, "subnets", &network.subnets.join(", "));
             }
+            if !network.gateways.is_empty() {
+                meta(ui, "gateways", &network.gateways.join(", "));
+            }
+            if !network.ip_ranges.is_empty() {
+                meta(ui, "ip range", &network.ip_ranges.join(", "));
+            }
         });
+        if !network.connected.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("CONNECTED CONTAINERS")
+                    .small()
+                    .color(theme::MUTED),
+            );
+            for name in &network.connected {
+                ui.label(RichText::new(name).monospace().small().color(theme::TEXT));
+            }
+        }
     }
 
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, _out: &mut Vec<Request>) {
+    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
@@ -163,23 +197,29 @@ impl PanelView for NetworksView {
                 },
             });
         }
-        if ui.input(|i| i.key_pressed(Key::B)) {
-            state.confirm = Some(Confirm {
-                title: "Prune networks".to_owned(),
-                body: "Remove all unused networks?".to_owned(),
-                confirm_label: "prune".to_owned(),
-                request: Request::Prune(docker_core::PruneKind::Networks),
-            });
+        if ui.input(|i| i.key_pressed(Key::I))
+            && let Some(id) = self.selected.clone()
+        {
+            out.push(Request::Inspect(docker_core::InspectTarget::Network(id)));
         }
     }
 
     fn hint(&self) -> &'static str {
-        "d remove · b bulk prune · / filter"
+        "j/k move · d remove · i inspect · / filter"
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
     }
 }
 
 fn meta(ui: &mut Ui, key: &str, value: &str) {
     ui.label(RichText::new(key).small().color(theme::MUTED));
-    ui.label(RichText::new(value).small().color(theme::TEXT));
+    let budget = (ui.available_width() / 7.0).max(8.0) as usize;
+    ui.label(
+        RichText::new(truncate(value, budget))
+            .small()
+            .color(theme::TEXT),
+    );
     ui.add_space(10.0);
 }

@@ -5,7 +5,10 @@ use eframe::egui::{self, Key, RichText, Ui};
 use ui_kit::theme;
 
 use crate::state::{AppState, Confirm};
-use crate::views::{PanelView, empty_state, human_bytes, right_label, section, truncate};
+use crate::views::{
+    PanelView, empty_state, filter_box, fuzzy_match, human_bytes, preselect_for_screenshot,
+    relative_age, resource_row, right_label, section, truncate,
+};
 
 #[derive(Default)]
 pub struct ImagesView {
@@ -16,14 +19,12 @@ pub struct ImagesView {
 
 impl ImagesView {
     fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a ImageSummary> {
-        let filter = state.filter.trim().to_ascii_lowercase();
+        let filter = state.filter.trim();
         state
             .images
             .iter()
             .filter(|image| {
-                filter.is_empty()
-                    || image.display_name().to_ascii_lowercase().contains(&filter)
-                    || image.id.to_ascii_lowercase().contains(&filter)
+                fuzzy_match(image.display_name(), filter) || fuzzy_match(&image.id, filter)
             })
             .collect()
     }
@@ -51,44 +52,52 @@ impl PanelView for ImagesView {
             section(ui, "IMAGES");
             right_label(ui, format!("{}", state.images.len()));
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut state.filter)
-                .hint_text("filter")
-                .desired_width(f32::INFINITY),
-        );
+        filter_box(ui, state);
         ui.separator();
 
-        let selected = self.selected.clone();
         let rows = self.filtered(state);
+        if self.selected.is_none()
+            && preselect_for_screenshot()
+            && let Some(first) = rows.first()
+        {
+            self.selected = Some(first.id.clone());
+        }
+        let selected = self.selected.clone();
+        let mut clicked: Option<String> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("no images").small().color(theme::MUTED));
+                    empty_state(ui, "no images", "pull one with docker pull");
                 }
                 for image in rows {
                     let is_selected = selected.as_deref() == Some(image.id.as_str());
-                    let label = format!(
-                        "{:<28} {:>9}",
-                        truncate(image.display_name(), 28),
-                        human_bytes(image.size)
+                    let right = format!(
+                        "{} · {}",
+                        human_bytes(image.size),
+                        relative_age(image.created)
                     );
-                    if ui
-                        .selectable_label(
-                            is_selected,
-                            RichText::new(label).color(if is_selected {
-                                theme::TEXT
-                            } else {
-                                theme::MUTED
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.selected = Some(image.id.clone());
+                    let response = resource_row(
+                        ui,
+                        is_selected,
+                        image.display_name(),
+                        &right,
+                        None,
+                        if is_selected {
+                            theme::TEXT
+                        } else {
+                            theme::MUTED
+                        },
+                    );
+                    if response.clicked() {
+                        clicked = Some(image.id.clone());
                     }
                 }
             });
+        if let Some(id) = clicked {
+            self.layers_for = None;
+            self.selected = Some(id);
+        }
     }
 
     fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
@@ -134,9 +143,8 @@ impl PanelView for ImagesView {
             }
             ui.label(
                 RichText::new(format!(
-                    "{} · {} bytes · {} containers",
+                    "{} · {} containers",
                     human_bytes(image.size),
-                    image.size,
                     image.containers
                 ))
                 .small()
@@ -165,6 +173,10 @@ impl PanelView for ImagesView {
                             .spacing([18.0, 4.0])
                             .striped(true)
                             .show(ui, |ui| {
+                                for label in ["layer", "created by", "size"] {
+                                    ui.label(RichText::new(label).small().color(theme::MUTED));
+                                }
+                                ui.end_row();
                                 for layer in &layers.layers {
                                     ui.label(
                                         RichText::new(truncate(&layer.id, 20))
@@ -198,7 +210,7 @@ impl PanelView for ImagesView {
         }
     }
 
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, _out: &mut Vec<Request>) {
+    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
@@ -222,17 +234,19 @@ impl PanelView for ImagesView {
                 },
             });
         }
-        if ui.input(|i| i.key_pressed(Key::B)) {
-            state.confirm = Some(Confirm {
-                title: "Prune images".to_owned(),
-                body: "Remove all dangling images?".to_owned(),
-                confirm_label: "prune".to_owned(),
-                request: Request::Prune(docker_core::PruneKind::Images),
-            });
+        if ui.input(|i| i.key_pressed(Key::I))
+            && let Some(id) = self.selected.clone()
+        {
+            out.push(Request::Inspect(docker_core::InspectTarget::Image(id)));
         }
     }
 
     fn hint(&self) -> &'static str {
-        "d remove · b bulk prune · / filter"
+        "j/k move · d remove · i inspect · / filter"
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.layers_for = None;
     }
 }

@@ -61,45 +61,67 @@ pub(crate) async fn inspect(docker: &Docker, id: &str) -> Result<String, DockerE
     to_pretty_json(&detail)
 }
 
-/// `network name -> attached container count`. Failures degrade to zero counts
+/// `network name -> attached container names`. Failures degrade to empty lists
 /// instead of hiding the network list.
-async fn container_usage(docker: &Docker) -> HashMap<String, usize> {
+async fn container_usage(docker: &Docker) -> HashMap<String, Vec<String>> {
     let options = ListContainersOptionsBuilder::new().all(true).build();
     let Ok(items) = docker.list_containers(Some(options)).await else {
         return HashMap::new();
     };
 
-    let mut usage: HashMap<String, usize> = HashMap::new();
+    let mut usage: HashMap<String, Vec<String>> = HashMap::new();
     for item in items {
+        let name = item
+            .names
+            .as_ref()
+            .and_then(|names| names.first())
+            .map(|name| name.trim_start_matches('/').to_owned())
+            .unwrap_or_else(|| item.id.unwrap_or_default());
         let Some(settings) = item.network_settings else {
             continue;
         };
-        for name in settings.networks.unwrap_or_default().into_keys() {
-            *usage.entry(name).or_insert(0) += 1;
+        for network in settings.networks.unwrap_or_default().into_keys() {
+            usage.entry(network).or_default().push(name.clone());
         }
+    }
+    for names in usage.values_mut() {
+        names.sort();
     }
     usage
 }
 
-fn map_network(item: Network, usage: &HashMap<String, usize>) -> NetworkSummary {
+fn map_network(item: Network, usage: &HashMap<String, Vec<String>>) -> NetworkSummary {
     let name = item.name.unwrap_or_default();
-    let subnets: Vec<String> = item
-        .ipam
-        .and_then(|ipam| ipam.config)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|config| config.subnet)
-        .filter(|subnet| !subnet.is_empty())
-        .collect();
+    let ipam = item.ipam.unwrap_or_default();
+    let ipam_driver = ipam.driver.filter(|driver| !driver.is_empty());
+    let mut subnets = Vec::new();
+    let mut gateways = Vec::new();
+    let mut ip_ranges = Vec::new();
+    for config in ipam.config.unwrap_or_default() {
+        if let Some(subnet) = config.subnet.filter(|subnet| !subnet.is_empty()) {
+            subnets.push(subnet);
+        }
+        if let Some(gateway) = config.gateway.filter(|gateway| !gateway.is_empty()) {
+            gateways.push(gateway);
+        }
+        if let Some(range) = config.ip_range.filter(|range| !range.is_empty()) {
+            ip_ranges.push(range);
+        }
+    }
+    let connected = usage.get(&name).cloned().unwrap_or_default();
 
     NetworkSummary {
-        containers: usage.get(&name).copied().unwrap_or(0),
+        containers: connected.len(),
         id: item.id.unwrap_or_default(),
         name,
         driver: item.driver.unwrap_or_else(|| "unknown".to_owned()),
         scope: item.scope.unwrap_or_else(|| "local".to_owned()),
         internal: item.internal.unwrap_or(false),
         subnets,
+        gateways,
+        ipam_driver,
+        ip_ranges,
+        connected,
     }
 }
 
@@ -138,7 +160,10 @@ mod tests {
     #[test]
     fn maps_core_fields_and_counts_containers() {
         let mut usage = HashMap::new();
-        usage.insert("my-net".to_owned(), 3usize);
+        usage.insert(
+            "my-net".to_owned(),
+            vec!["api".to_owned(), "db".to_owned(), "web".to_owned()],
+        );
 
         let network = map_network(api_network("my-net", "bridge"), &usage);
         assert_eq!(network.id, "my-net-id");
@@ -148,6 +173,7 @@ mod tests {
         assert!(!network.internal);
         assert!(network.subnets.is_empty());
         assert_eq!(network.containers, 3);
+        assert_eq!(network.connected, vec!["api", "db", "web"]);
         assert_eq!(network.short_id(), "my-net-id");
     }
 
@@ -159,6 +185,8 @@ mod tests {
             config: Some(vec![
                 IpamConfig {
                     subnet: Some("172.20.0.0/16".to_owned()),
+                    gateway: Some("172.20.0.1".to_owned()),
+                    ip_range: Some("172.20.10.0/24".to_owned()),
                     ..Default::default()
                 },
                 IpamConfig {
@@ -170,12 +198,16 @@ mod tests {
                     ..Default::default()
                 },
             ]),
+            driver: Some("default".to_owned()),
             ..Default::default()
         });
 
         let network = map_network(api, &HashMap::new());
         assert!(network.internal);
         assert_eq!(network.subnets, vec!["172.20.0.0/16", "fd00::/64"]);
+        assert_eq!(network.gateways, vec!["172.20.0.1"]);
+        assert_eq!(network.ip_ranges, vec!["172.20.10.0/24"]);
+        assert_eq!(network.ipam_driver.as_deref(), Some("default"));
         assert_eq!(network.containers, 0);
     }
 

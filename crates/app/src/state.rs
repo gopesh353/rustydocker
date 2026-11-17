@@ -23,13 +23,24 @@ pub struct AppState {
     pub active: Panel,
     pub filter: String,
     pub show_stopped: bool,
+    /// The `/` key asks the next drawn list to focus its filter box.
+    pub focus_filter: bool,
 
     pub engine: Option<String>,
     pub busy: bool,
     pub error: Option<String>,
     pub toast: Option<Toast>,
+    /// Container the next containers-panel frame should select (set when a
+    /// project action jumps to that container's logs).
+    pub pending_container: Option<String>,
+    /// Up to three recent toasts, newest last.
+    pub toasts: Vec<Toast>,
     pub confirm: Option<Confirm>,
     pub show_help: bool,
+    pub bulk_menu: bool,
+    pub custom_menu: bool,
+    pub show_config: bool,
+    pub screen_mode: ScreenMode,
 
     pub logs: LogBuffer,
     pub logs_follow: bool,
@@ -55,12 +66,19 @@ impl AppState {
             active: Panel::Containers,
             filter: String::new(),
             show_stopped: config.show_stopped,
+            focus_filter: false,
             engine: None,
             busy: false,
             error: None,
             toast: None,
+            pending_container: None,
+            toasts: Vec::new(),
             confirm: None,
             show_help: false,
+            bulk_menu: false,
+            custom_menu: false,
+            show_config: false,
+            screen_mode: ScreenMode::default(),
             logs: LogBuffer::new(50_000),
             logs_follow: true,
             logs_search: String::new(),
@@ -84,8 +102,69 @@ impl AppState {
             .filter(|c| c.state.is_running())
             .count()
     }
+
+    /// Record a toast both as the status-bar line and in the small stack.
+    pub fn push_toast(&mut self, toast: Toast) {
+        self.toast = Some(toast.clone());
+        self.toasts.push(toast);
+        while self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    /// Drop toasts past their lifetime. Errors linger twice as long.
+    pub fn expire_toasts(&mut self) {
+        self.toasts
+            .retain(|toast| toast.at.elapsed() < toast.lifetime());
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.at.elapsed() >= toast.lifetime())
+        {
+            self.toast = None;
+        }
+    }
 }
 
+/// How much of the window the resource list takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    /// List plus main pane.
+    #[default]
+    Normal,
+    /// Narrower list, more room for the detail pane.
+    Half,
+    /// Main pane only.
+    Full,
+}
+
+impl ScreenMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Half => "half",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Half,
+            Self::Half => Self::Full,
+            Self::Full => Self::Normal,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Normal => Self::Full,
+            Self::Half => Self::Normal,
+            Self::Full => Self::Half,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Toast {
     pub text: String,
     pub error: bool,
@@ -106,6 +185,15 @@ impl Toast {
             text: text.into(),
             error: true,
             at: Instant::now(),
+        }
+    }
+
+    /// Errors stay on screen longer than confirmations.
+    pub fn lifetime(&self) -> std::time::Duration {
+        if self.error {
+            std::time::Duration::from_secs(8)
+        } else {
+            std::time::Duration::from_secs(4)
         }
     }
 }

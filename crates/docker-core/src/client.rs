@@ -295,11 +295,12 @@ impl Service {
             Request::RunCustom { container, command } => {
                 self.run(compose::run_custom(&container, &command)).await;
             }
-            Request::OpenProject(path) => {
-                self.sink.send(Event::ActionFailed {
-                    message: format!("opening project {} is not implemented (W5)", path.display()),
-                });
-            }
+            Request::OpenProject(path) => match compose::open(&path) {
+                Ok(message) => self.sink.send(Event::ActionDone { message }),
+                Err(err) => self.sink.send(Event::ActionFailed {
+                    message: err.message(),
+                }),
+            },
             Request::Shutdown => {}
         }
     }

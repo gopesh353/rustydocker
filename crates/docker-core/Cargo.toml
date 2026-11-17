@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Opt-in tests that touch a real Docker daemon; run via scripts/e2e-docker.sh.
+live-tests = []
+
 [dependencies]
 bollard.workspace = true
 tokio.workspace = true

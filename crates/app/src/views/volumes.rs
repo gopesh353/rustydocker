@@ -152,6 +152,27 @@ impl PanelView for VolumesView {
         if ui.input(|i| i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp)) {
             self.step(state, -1);
         }
+        if ui.input(|i| i.key_pressed(Key::D))
+            && let Some(name) = self.selected.clone()
+        {
+            state.confirm = Some(Confirm {
+                title: "Remove volume".to_owned(),
+                body: format!("Remove {name}? This cannot be undone."),
+                confirm_label: "remove".to_owned(),
+                request: Request::VolumeAction {
+                    name,
+                    action: VolumeAction::Remove,
+                },
+            });
+        }
+        if ui.input(|i| i.key_pressed(Key::B)) {
+            state.confirm = Some(Confirm {
+                title: "Prune volumes".to_owned(),
+                body: "Remove all unused volumes?".to_owned(),
+                confirm_label: "prune".to_owned(),
+                request: Request::Prune(docker_core::PruneKind::Volumes),
+            });
+        }
     }
 
     fn hint(&self) -> &'static str {

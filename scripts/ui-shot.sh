@@ -17,5 +17,9 @@ if [[ ! -s "$out" ]]; then
   RUSTYDOCKER_SCREENSHOT="$out" WINIT_UNIX_BACKEND=x11 timeout 90 cargo run -p rustydocker --quiet >/dev/null 2>&1 || true
 fi
 
+if [[ ! -s "$out" ]] && command -v xvfb-run >/dev/null 2>&1; then
+  RUSTYDOCKER_SCREENSHOT="$out" WAYLAND_DISPLAY= WINIT_UNIX_BACKEND=x11 xvfb-run -a timeout 90 cargo run -p rustydocker --quiet >/dev/null 2>&1 || true
+fi
+
 [[ -s "$out" ]] || { echo "screenshot failed on both Wayland and X11" >&2; exit 1; }
 echo "$out"

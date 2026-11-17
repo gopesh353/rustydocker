@@ -4,7 +4,10 @@
 //! with frozen signatures that `client.rs` dispatches to.
 
 use bollard::Docker;
-use bollard::query_parameters::ListContainersOptionsBuilder;
+use bollard::query_parameters::{
+    KillContainerOptions, ListContainersOptionsBuilder, PruneContainersOptionsBuilder,
+    RemoveContainerOptions, RestartContainerOptions, StartContainerOptions, StopContainerOptions,
+};
 
 use crate::command::ContainerAction;
 use crate::error::DockerError;
@@ -20,19 +23,72 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ContainerSummary>, Docke
 }
 
 pub(crate) async fn action(
-    _docker: &Docker,
-    _id: &str,
-    _action: ContainerAction,
+    docker: &Docker,
+    id: &str,
+    action: ContainerAction,
 ) -> Result<String, DockerError> {
-    Err(DockerError::Unsupported("container actions (W1)"))
+    let api = |err| DockerError::api(err);
+    match action {
+        ContainerAction::Start => docker
+            .start_container(id, None::<StartContainerOptions>)
+            .await
+            .map_err(api)?,
+        ContainerAction::Stop => docker
+            .stop_container(id, None::<StopContainerOptions>)
+            .await
+            .map_err(api)?,
+        ContainerAction::Restart => docker
+            .restart_container(id, None::<RestartContainerOptions>)
+            .await
+            .map_err(api)?,
+        ContainerAction::Pause => docker.pause_container(id).await.map_err(api)?,
+        ContainerAction::Unpause => docker.unpause_container(id).await.map_err(api)?,
+        ContainerAction::Kill => docker
+            .kill_container(id, None::<KillContainerOptions>)
+            .await
+            .map_err(api)?,
+        ContainerAction::Remove => docker
+            .remove_container(
+                id,
+                Some(RemoveContainerOptions {
+                    force: false,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(api)?,
+    }
+    Ok(format!("{} {}", action.verb(), short_id(id)))
 }
 
-pub(crate) async fn inspect(_docker: &Docker, _id: &str) -> Result<String, DockerError> {
-    Err(DockerError::Unsupported("container inspect (W1)"))
+pub(crate) async fn inspect(docker: &Docker, id: &str) -> Result<String, DockerError> {
+    let detail = docker
+        .inspect_container(id, None)
+        .await
+        .map_err(DockerError::api)?;
+    serde_json::to_string_pretty(&detail)
+        .map_err(|err| DockerError::Other(format!("cannot render JSON: {err}")))
 }
 
-pub(crate) async fn prune(_docker: &Docker) -> Result<String, DockerError> {
-    Err(DockerError::Unsupported("container prune (W1)"))
+pub(crate) async fn prune(docker: &Docker) -> Result<String, DockerError> {
+    let response = docker
+        .prune_containers(Some(PruneContainersOptionsBuilder::new().build()))
+        .await
+        .map_err(DockerError::api)?;
+    let removed = response.containers_deleted.unwrap_or_default().len();
+    let reclaimed = response.space_reclaimed.unwrap_or(0).max(0);
+    Ok(match (removed, reclaimed) {
+        (0, _) => "no stopped containers to prune".to_owned(),
+        (count, 0) => format!("pruned {count} stopped container(s)"),
+        (count, bytes) => format!(
+            "pruned {count} stopped container(s), reclaimed {:.1} MB",
+            bytes as f64 / 1_000_000.0
+        ),
+    })
+}
+
+fn short_id(id: &str) -> &str {
+    &id[..id.len().min(12)]
 }
 
 fn map_summary(item: bollard::models::ContainerSummary) -> ContainerSummary {

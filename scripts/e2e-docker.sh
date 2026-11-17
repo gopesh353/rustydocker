@@ -15,7 +15,8 @@ trap cleanup EXIT
 
 docker volume create "${prefix}-vol" >/dev/null
 docker network create "${prefix}-net" >/dev/null
-docker run -d --name "${prefix}-a" --network "${prefix}-net" alpine sleep 3600 >/dev/null
+docker run -d --name "${prefix}-a" --network "${prefix}-net" alpine \
+  sh -c 'echo rustydocker-e2e-ready; exec sleep 3600' >/dev/null
 docker run -d --name "${prefix}-b" -v "${prefix}-vol:/data" alpine sleep 3600 >/dev/null
 
 export RUSTYDOCKER_E2E_PREFIX="$prefix"

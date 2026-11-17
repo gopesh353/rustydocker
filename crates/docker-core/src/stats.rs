@@ -1,17 +1,114 @@
 //! 1 Hz stats streaming. OWNER: worker W1 (Phase 1).
 
 use bollard::Docker;
+use bollard::models::ContainerStatsResponse;
+use bollard::query_parameters::StatsOptionsBuilder;
+use futures_util::StreamExt;
 
 use crate::client::EventSink;
+use crate::command::Event;
 use crate::error::DockerError;
+use crate::types::ContainerStats;
 
 pub(crate) async fn stream(
-    _docker: &Docker,
-    _container: &str,
-    _sink: &EventSink,
+    docker: &Docker,
+    container: &str,
+    sink: &EventSink,
 ) -> Result<(), DockerError> {
-    // Phase 1, worker W1.
-    Err(DockerError::Unsupported("stats streaming (Phase 1, W1)"))
+    let options = StatsOptionsBuilder::new()
+        .stream(true)
+        .one_shot(false)
+        .build();
+    let mut stream = docker.stats(container, Some(options));
+
+    while let Some(item) = stream.next().await {
+        let response = item.map_err(DockerError::api)?;
+        sink.send(Event::Stats {
+            container: container.to_owned(),
+            stats: map_stats(&response),
+        });
+    }
+    Ok(())
+}
+
+fn map_stats(response: &ContainerStatsResponse) -> ContainerStats {
+    let (cpu_total, pre_cpu_total, system_cpu, pre_system_cpu, online_cpus) =
+        match (&response.cpu_stats, &response.precpu_stats) {
+            (Some(cpu), Some(pre)) => (
+                cpu.cpu_usage
+                    .as_ref()
+                    .and_then(|usage| usage.total_usage)
+                    .unwrap_or(0),
+                pre.cpu_usage
+                    .as_ref()
+                    .and_then(|usage| usage.total_usage)
+                    .unwrap_or(0),
+                cpu.system_cpu_usage.unwrap_or(0),
+                pre.system_cpu_usage.unwrap_or(0),
+                cpu.online_cpus.unwrap_or(1) as u64,
+            ),
+            _ => (0, 0, 0, 0, 1),
+        };
+
+    let mem_used = response
+        .memory_stats
+        .as_ref()
+        .and_then(|memory| memory.usage)
+        .unwrap_or(0);
+    let mem_limit = response
+        .memory_stats
+        .as_ref()
+        .and_then(|memory| memory.limit)
+        .unwrap_or(0);
+    let mem_percent = if mem_limit > 0 {
+        (mem_used as f64 / mem_limit as f64 * 100.0) as f32
+    } else {
+        0.0
+    };
+
+    let (mut net_rx, mut net_tx) = (0u64, 0u64);
+    for stats in response.networks.iter().flat_map(|nets| nets.values()) {
+        net_rx += stats.rx_bytes.unwrap_or(0);
+        net_tx += stats.tx_bytes.unwrap_or(0);
+    }
+
+    let (mut blk_read, mut blk_write) = (0u64, 0u64);
+    if let Some(entries) = response
+        .blkio_stats
+        .as_ref()
+        .and_then(|blkio| blkio.io_service_bytes_recursive.as_ref())
+    {
+        for entry in entries {
+            let value = entry.value.unwrap_or(0);
+            match entry.op.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                Some("read") => blk_read += value,
+                Some("write") => blk_write += value,
+                _ => {}
+            }
+        }
+    }
+
+    ContainerStats {
+        cpu_percent: cpu_percent(
+            cpu_total,
+            pre_cpu_total,
+            system_cpu,
+            pre_system_cpu,
+            online_cpus,
+        ),
+        mem_used,
+        mem_limit,
+        mem_percent,
+        net_rx,
+        net_tx,
+        blk_read,
+        blk_write,
+        pids: response
+            .pids_stats
+            .as_ref()
+            .and_then(|pids| pids.current)
+            .unwrap_or(0),
+    }
 }
 
 /// Docker's CPU percentage formula, kept here so it is unit-testable.

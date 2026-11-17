@@ -10,6 +10,8 @@ use crate::views::{PanelView, empty_state, human_bytes, right_label, section, tr
 #[derive(Default)]
 pub struct ImagesView {
     selected: Option<String>,
+    /// Image id whose layer history has already been requested.
+    layers_for: Option<String>,
 }
 
 impl ImagesView {
@@ -142,11 +144,58 @@ impl PanelView for ImagesView {
             );
         });
         ui.separator();
-        ui.label(
-            RichText::new("layer history lands in Phase 1 (worker W4)")
-                .small()
-                .color(theme::MUTED),
-        );
+
+        if self.layers_for.as_deref() != Some(image.id.as_str()) {
+            self.layers_for = Some(image.id.clone());
+            out.push(Request::ImageLayers(image.id.clone()));
+        }
+
+        let layers = state
+            .layers
+            .as_ref()
+            .filter(|layers| layers.image == image.id || image.id.ends_with(&layers.image));
+        match layers {
+            Some(layers) if !layers.layers.is_empty() => {
+                section(ui, "LAYERS");
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("image-layers")
+                            .num_columns(3)
+                            .spacing([18.0, 4.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for layer in &layers.layers {
+                                    ui.label(
+                                        RichText::new(truncate(&layer.id, 20))
+                                            .monospace()
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate(&layer.created_by, 72))
+                                            .monospace()
+                                            .small()
+                                            .color(theme::TEXT),
+                                    );
+                                    ui.label(
+                                        RichText::new(human_bytes(layer.size))
+                                            .small()
+                                            .color(theme::MUTED),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+            _ => {
+                ui.label(
+                    RichText::new("loading layer history…")
+                        .small()
+                        .color(theme::MUTED),
+                );
+            }
+        }
     }
 
     fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, _out: &mut Vec<Request>) {
@@ -158,6 +207,28 @@ impl PanelView for ImagesView {
         }
         if ui.input(|i| i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp)) {
             self.step(state, -1);
+        }
+        if ui.input(|i| i.key_pressed(Key::D))
+            && let Some(id) = self.selected.clone()
+            && let Some(image) = state.images.iter().find(|image| image.id == id)
+        {
+            state.confirm = Some(Confirm {
+                title: "Remove image".to_owned(),
+                body: format!("Remove {}?", image.display_name()),
+                confirm_label: "remove".to_owned(),
+                request: Request::ImageAction {
+                    id: id.clone(),
+                    action: ImageAction::Remove,
+                },
+            });
+        }
+        if ui.input(|i| i.key_pressed(Key::B)) {
+            state.confirm = Some(Confirm {
+                title: "Prune images".to_owned(),
+                body: "Remove all dangling images?".to_owned(),
+                confirm_label: "prune".to_owned(),
+                request: Request::Prune(docker_core::PruneKind::Images),
+            });
         }
     }
 

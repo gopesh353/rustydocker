@@ -6,10 +6,9 @@ use docker_core::{ContainerAction, ContainerSummary, InspectTarget, LogOptions, 
 use eframe::egui::{self, Key, RichText, Ui};
 use ui_kit::theme;
 
-use crate::state::{AppState, Confirm};
+use crate::state::{AppState, Confirm, Toast};
 use crate::views::{
-    PanelView, detail, empty_state, human_bytes, right_label, section, state_color, state_dot,
-    truncate,
+    PanelView, detail, empty_state, right_label, section, state_color, state_dot, truncate,
 };
 
 #[derive(Default)]
@@ -162,6 +161,9 @@ impl PanelView for ContainersView {
                     },
                 });
             }
+            if ui.button("shell").clicked() {
+                open_shell(state, &container.id);
+            }
             if ui.button("remove").clicked() {
                 state.confirm = Some(Confirm {
                     title: "Remove container".to_owned(),
@@ -274,6 +276,9 @@ impl PanelView for ContainersView {
                 },
             });
         }
+        if ui.input(|i| i.key_pressed(Key::E)) {
+            open_shell(state, &id);
+        }
         if ui.input(|i| i.key_pressed(Key::D)) {
             state.confirm = Some(Confirm {
                 title: "Remove container".to_owned(),
@@ -295,6 +300,20 @@ impl PanelView for ContainersView {
     }
 }
 
+fn open_shell(state: &mut AppState, id: &str) {
+    let argv = vec![
+        "docker".to_owned(),
+        "exec".to_owned(),
+        "-it".to_owned(),
+        id.to_owned(),
+        "/bin/sh".to_owned(),
+    ];
+    state.toast = Some(match crate::terminal::launch(&argv) {
+        Ok(term) => Toast::ok(format!("shell opened in {term}")),
+        Err(err) => Toast::error(format!("cannot open a terminal: {err}")),
+    });
+}
+
 fn meta(ui: &mut Ui, key: &str, value: &str) {
     ui.label(RichText::new(key).small().color(theme::MUTED));
     ui.label(
@@ -303,9 +322,4 @@ fn meta(ui: &mut Ui, key: &str, value: &str) {
             .color(theme::TEXT),
     );
     ui.add_space(10.0);
-}
-
-#[allow(dead_code)]
-fn _unused_size_helper(bytes: i64) -> String {
-    human_bytes(bytes)
 }

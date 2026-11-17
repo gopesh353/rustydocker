@@ -32,10 +32,13 @@ pub struct AppState {
     pub show_help: bool,
 
     pub logs: LogBuffer,
+    pub logs_follow: bool,
+    pub logs_search: String,
     pub stats: Option<ContainerStats>,
     pub stats_container: Option<String>,
     pub stats_history: VecDeque<StatsPoint>,
     pub inspect: Option<InspectView>,
+    pub inspect_search: String,
     pub layers: Option<LayersView>,
 
     pub config: Config,
@@ -59,10 +62,13 @@ impl AppState {
             confirm: None,
             show_help: false,
             logs: LogBuffer::new(50_000),
+            logs_follow: true,
+            logs_search: String::new(),
             stats: None,
             stats_container: None,
             stats_history: VecDeque::with_capacity(120),
             inspect: None,
+            inspect_search: String::new(),
             layers: None,
             config,
         }
@@ -116,7 +122,6 @@ pub struct InspectView {
     pub json: String,
 }
 
-#[allow(dead_code)] // read by worker W4's images pane
 pub struct LayersView {
     pub image: String,
     pub layers: Vec<docker_core::ImageLayer>,

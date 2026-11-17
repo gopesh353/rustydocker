@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.rustydocker.rustydocker</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>RustyDocker</name>
+  <summary>Fast, minimalist desktop UI for Docker and Docker Compose</summary>
+  <description>
+    <p>
+      RustyDocker is a blazing fast, keyboard-first desktop UI for managing Docker containers,
+      compose projects, images, volumes, and networks. Built with Rust and egui, it delivers
+      instant startup, low memory overhead, and smooth real-time telemetry without Electron bloat.
+    </p>
+  </description>
+  <launchable type="desktop-id">rustydocker.desktop</launchable>
+  <url type="homepage">https://github.com/rustydocker/rustydocker</url>
+  <provides>
+    <binary>rustydocker</binary>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-11-17"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -80,6 +80,18 @@ Designed for developers who want instant responsiveness, low memory overhead, an
 
 ## Installation
 
+### Standalone AppImage
+
+Run RustyDocker directly on any modern Linux distribution without installation:
+
+```bash
+# Build the AppImage
+./scripts/build-appimage.sh
+
+# Run directly (or double click in file manager)
+./dist/RustyDocker-x86_64.AppImage
+```
+
 ### Quick Install Script
 
 Install the pre-compiled binary, desktop launcher, and high-resolution icons to `~/.local`:

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141822"/>
+      <stop offset="100%" stop-color="#0b0e14"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="box" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
+      <feDropShadow dx="0" dy="16" stdDeviation="24" flood-color="#000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+
+  <!-- Base rounded icon plate -->
+  <rect x="32" y="32" width="448" height="448" rx="96" fill="url(#bg)" stroke="#222b3d" stroke-width="8" filter="url(#shadow)"/>
+
+  <!-- Top bar dots -->
+  <circle cx="96" cy="88" r="10" fill="#ef4444" opacity="0.8"/>
+  <circle cx="128" cy="88" r="10" fill="#eab308" opacity="0.8"/>
+  <circle cx="160" cy="88" r="10" fill="#22c55e" opacity="0.8"/>
+
+  <!-- Docker cargo blocks (container grid) -->
+  <g transform="translate(116, 140)">
+    <!-- Top row -->
+    <rect x="56" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
+    <rect x="116" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
+    <rect x="176" y="0" width="48" height="40" rx="8" fill="#38bdf8"/>
+
+    <!-- Middle row -->
+    <rect x="0" y="50" width="48" height="40" rx="8" fill="#38bdf8"/>
+    <rect x="56" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
+    <rect x="116" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
+    <rect x="176" y="50" width="48" height="40" rx="8" fill="#60a5fa"/>
+    <rect x="232" y="50" width="48" height="40" rx="8" fill="#38bdf8"/>
+
+    <!-- Whale body curve / Hull base -->
+    <path d="M -16 102 C -16 102, 12 186, 140 186 C 268 186, 296 120, 296 102 Z" fill="url(#accent)"/>
+    <circle cx="250" cy="126" r="8" fill="#0b0e14"/>
+  </g>
+
+  <!-- Rust cogwheel accent badge on bottom right -->
+  <g transform="translate(340, 340)">
+    <circle cx="40" cy="40" r="42" fill="#181d28" stroke="#38bdf8" stroke-width="4"/>
+    <text x="40" y="49" font-family="monospace, monospace" font-size="28" font-weight="900" fill="#38bdf8" text-anchor="middle">rd</text>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=RustyDocker
+GenericName=Docker Manager
+Comment=Fast, minimalist Docker UI built in Rust with egui
+Exec=rustydocker %U
+Icon=rustydocker
+Terminal=false
+Categories=Development;System;Utility;
+Keywords=docker;containers;compose;images;volumes;networks;lazydocker;
+StartupWMClass=rustydocker
+StartupNotify=true

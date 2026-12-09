@@ -1,110 +1,157 @@
-//! Stats pane: one sparkline per metric plus a numeric grid.
+//! Live stats: readouts + a minimal area sparkline on gpui canvas.
 
-use docker_core::Request;
-use eframe::egui::{self, RichText, Ui};
-use ui_kit::theme;
-use ui_kit::widgets::sparkline;
+use gpui::prelude::*;
+use gpui::{Context, Pixels, Point, px};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::AppState;
+use crate::app::RustyDocker;
 use crate::views::human_bytes;
 
-pub fn show(ui: &mut Ui, state: &mut AppState, container_id: &str, out: &mut Vec<Request>) {
-    // Opening the stats tab starts the stream, like lazydocker.
-    if state.stats_container.as_deref() != Some(container_id) {
-        state.stats_container = Some(container_id.to_owned());
-        state.stats_history.clear();
-        state.stats = None;
-        out.push(Request::WatchStats {
-            container: container_id.to_owned(),
-        });
-    }
+pub fn render(
+    app: &RustyDocker,
+    cx: &mut Context<RustyDocker>,
+    _container: &str,
+) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let stats = app.state.stats;
 
-    ui.horizontal(|ui| {
-        if ui.button("restart").clicked() {
-            state.stats_history.clear();
-            state.stats = None;
-            out.push(Request::WatchStats {
-                container: container_id.to_owned(),
-            });
-        }
-        ui.label(
-            RichText::new(format!("{} samples · 1 Hz", state.stats_history.len()))
-                .small()
-                .color(theme::MUTED),
-        );
-    });
+    let Some(s) = stats else {
+        return w::empty_state(
+            "icons/chart-line.svg",
+            "Waiting for stats",
+            "Updates once a second while the container is running.",
+            cx,
+        )
+        .into_any_element();
+    };
 
-    let cpu: Vec<f32> = state
+    let cpu_series: Vec<f32> = app
+        .state
         .stats_history
         .iter()
-        .map(|point| point.cpu_percent)
+        .map(|p| p.cpu_percent)
         .collect();
-    let memory: Vec<f32> = state
+    let mem_series: Vec<f32> = app
+        .state
         .stats_history
         .iter()
-        .map(|point| point.mem_bytes as f32 / (1024.0 * 1024.0))
+        .map(|p| p.mem_bytes as f32)
         .collect();
-    let memory_max = memory.iter().copied().fold(1.0_f32, f32::max).max(16.0);
+    let accent = t.primary;
+    let muted = t.muted_foreground;
 
-    ui.add_space(6.0);
-    ui.label(RichText::new("CPU %").small().color(theme::MUTED));
-    sparkline(ui, 74.0, &cpu, 100.0, theme::ACCENT);
-    ui.add_space(8.0);
-    ui.label(RichText::new("MEMORY (MiB)").small().color(theme::MUTED));
-    sparkline(ui, 74.0, &memory, memory_max, theme::GREEN);
+    let readout = |label: &str, value: String, cx: &mut Context<RustyDocker>| {
+        let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        w::v_flex()
+            .flex_1()
+            .p_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui::div()
+                    .text_size(px(10.0))
+                    .text_color(muted)
+                    .child(label.to_owned()),
+            )
+            .child(
+                gpui::div()
+                    .text_size(px(18.0))
+                    .font_weight(gpui::FontWeight::from(ui_kit::theme::WEIGHT_BOLD))
+                    .text_color(fg)
+                    .child(value),
+            )
+    };
 
-    ui.add_space(10.0);
-    ui.separator();
-
-    let stats = state.stats.unwrap_or_default();
-    egui::Grid::new("stats-grid")
-        .num_columns(2)
-        .spacing([28.0, 6.0])
-        .show(ui, |ui| {
-            stat(ui, "cpu", format!("{:.1}%", stats.cpu_percent));
-            stat(
-                ui,
-                "memory",
-                format!(
-                    "{} / {} ({:.1}%)",
-                    human_bytes(stats.mem_used as i64),
-                    human_bytes(stats.mem_limit as i64),
-                    stats.mem_percent
-                ),
-            );
-            stat(
-                ui,
-                "network",
-                format!(
-                    "rx {} · tx {}",
-                    human_bytes(stats.net_rx as i64),
-                    human_bytes(stats.net_tx as i64)
-                ),
-            );
-            stat(
-                ui,
-                "block io",
-                format!(
-                    "read {} · write {}",
-                    human_bytes(stats.blk_read as i64),
-                    human_bytes(stats.blk_write as i64)
-                ),
-            );
-            stat(ui, "pids", stats.pids.to_string());
-        });
-
-    if state.stats.is_none() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("waiting for the first sample…")
-                .small()
-                .color(theme::MUTED),
-        );
-    }
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .p_3()
+        .gap_3()
+        .child(
+            w::h_flex()
+                .gap_3()
+                .child(readout("CPU", format!("{:.1}%", s.cpu_percent), cx))
+                .child(readout(
+                    "Memory",
+                    format!(
+                        "{} / {}",
+                        human_bytes(s.mem_used as i64),
+                        human_bytes(s.mem_limit as i64)
+                    ),
+                    cx,
+                ))
+                .child(readout("Memory %", format!("{:.1}%", s.mem_percent), cx)),
+        )
+        .child(w::section_label("cpu usage", cx))
+        .child(sparkline(cpu_series, accent, muted))
+        .child(w::section_label("memory usage", cx))
+        .child(sparkline(mem_series, accent, muted))
+        .child(
+            w::h_flex()
+                .gap_3()
+                .flex_wrap()
+                .child(kv("Network received", human_bytes(s.net_rx as i64), cx))
+                .child(kv("Network sent", human_bytes(s.net_tx as i64), cx))
+                .child(kv("Disk read", human_bytes(s.blk_read as i64), cx))
+                .child(kv("Disk written", human_bytes(s.blk_write as i64), cx))
+                .child(kv("Processes", s.pids.to_string(), cx)),
+        )
+        .into_any_element()
 }
 
-fn stat(ui: &mut Ui, label: &str, value: String) {
-    ui.label(RichText::new(label).small().color(theme::MUTED));
-    ui.label(RichText::new(value).monospace().color(theme::TEXT));
-    ui.end_row();
+fn kv(label: &str, value: String, cx: &mut Context<RustyDocker>) -> gpui::Div {
+    let muted = cx.theme().muted_foreground;
+    w::h_flex()
+        .gap_1()
+        .items_center()
+        .child(
+            gpui::div()
+                .text_size(px(11.0))
+                .text_color(muted)
+                .child(label.to_owned()),
+        )
+        .child(gpui::div().text_size(px(11.0)).child(value))
+}
+
+/// Minimal area sparkline. `gpui::canvas`.
+fn sparkline(series: Vec<f32>, stroke: gpui::Hsla, _muted: gpui::Hsla) -> impl IntoElement {
+    gpui::div().h(px(72.0)).w_full().child(
+        gpui::canvas(
+            |bounds, _window, _cx| bounds,
+            move |_bounds_paint, _bounds, window, _cx| {
+                if series.len() < 2 {
+                    return;
+                }
+                let max = series.iter().cloned().fold(0.0f32, f32::max).max(1.0);
+                let min = series.iter().cloned().fold(f32::INFINITY, f32::min);
+                let span = (max - min).max(1.0);
+                let w = _bounds_paint.size.width.as_f32();
+                let h = _bounds_paint.size.height.as_f32();
+                let n = series.len();
+                let pts: Vec<Point<Pixels>> = series
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let x =
+                            _bounds_paint.origin.x + Pixels::from(w * i as f32 / (n - 1) as f32);
+                        let y = _bounds_paint.origin.y + Pixels::from(h - (h * (v - min) / span));
+                        gpui::point(x, y)
+                    })
+                    .collect();
+                let mut builder = gpui::PathBuilder::stroke(px(1.5));
+                builder.move_to(pts[0]);
+                for p in &pts[1..] {
+                    builder.line_to(*p);
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, stroke);
+                }
+            },
+        )
+        .size_full(),
+    )
 }

@@ -1,9 +1,13 @@
-//! Minimal dark, monospace UI kit for rustydocker.
+//! RustyDocker GPUI design system.
 //!
-//! `theme` is the single source of colour truth; `widgets` holds the small
-//! reusable pieces (keycaps, rows, sparklines, empty states).
+//! A quiet, hairline-driven minimalist layer on top of `gpui-kit`. Strictly
+//! black, white and grey; colour appears only in small status dots. No
+//! gradients, no shadows except dialogs; spacing does the work.
 
+extern crate gpui_kit as gpui;
+
+pub mod assets;
 pub mod theme;
 pub mod widgets;
 
-pub use theme::*;
+pub use gpui_kit as kit;

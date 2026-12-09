@@ -3,7 +3,7 @@
 Your training data is older than these crates. Confirm anything you are unsure
 about against docs.rs or Context7; do not guess.
 
-## egui / eframe 0.37 — "Ui-first" API (breaking)
+## GPUI Kit 0.11.0 (`gpui-kit`) — entity/retained model (breaking)
 
 - `eframe::App` has **`fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame)`**.
   There is no `update(&mut self, ctx, frame)` anymore. Optional
@@ -20,7 +20,7 @@ about against docs.rs or Context7; do not guess.
 - The root `Ui` has no margin/background; `CentralPanel` supplies it.
 - Widgets (`ui.label`, `TextEdit`, `ScrollArea`, `Grid`, `RichText`) are unchanged.
 
-## eframe renderer + screenshots
+## GPUI renderer + screenshots
 
 - We build with `default-features = false` + `glow`, and set
   `NativeOptions { renderer: eframe::Renderer::Glow, .. }`.

@@ -1,257 +1,214 @@
-//! Images panel. OWNER: worker W4 (remove/prune/layers/inspect).
+//! Images panel.
 
-use docker_core::{ImageAction, ImageSummary, Request};
-use eframe::egui::{self, Key, RichText, Ui};
-use ui_kit::theme;
+use docker_core::{Panel, PruneKind, Request};
+use gpui::prelude::*;
+use gpui::{Context, px};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::{AppState, Confirm};
-use crate::views::{
-    PanelView, empty_state, filter_box, fuzzy_match, human_bytes, preselect_for_screenshot,
-    relative_age, resource_row, right_label, section, truncate,
-};
+use crate::app::RustyDocker;
+use crate::views::{filtered_images, human_bytes, relative_age, truncate};
 
-#[derive(Default)]
-pub struct ImagesView {
-    selected: Option<String>,
-    /// Image id whose layer history has already been requested.
-    layers_for: Option<String>,
+pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let muted = t.muted;
+    let images = filtered_images(app);
+    let selected = app.selected_index(Panel::Images);
+
+    let body = if images.is_empty() {
+        w::empty_state(
+            "icons/boxes.svg",
+            "No images yet",
+            "Pull an image with Docker and it will appear here.",
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let mut list = w::v_flex()
+            .id("images-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (idx, img) in images.iter().enumerate() {
+            let is_sel = idx == selected;
+            let img_id = img.id.clone();
+            list = list.child(
+                gpui::div()
+                    .id(gpui::ElementId::Name(format!("image-{idx}").into()))
+                    .h(px(38.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(if is_sel {
+                        t.muted
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_l_2()
+                    .border_color(if is_sel {
+                        t.primary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| s.bg(muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_selected(Panel::Images, idx);
+                        this.send(Request::ImageLayers(img_id.clone()));
+                        cx.notify();
+                    }))
+                    .child(
+                        w::v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                gpui::div()
+                                    .text_size(px(ui_kit::theme::SIZE_BASE))
+                                    .truncate()
+                                    .child(truncate(img.display_name(), 48)),
+                            )
+                            .child(
+                                gpui::div()
+                                    .text_size(px(ui_kit::theme::SIZE_SMALL))
+                                    .text_color(t.muted_foreground)
+                                    .truncate()
+                                    .child(truncate(&img.id, 18)),
+                            ),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(ui_kit::theme::SIZE_SMALL))
+                            .text_color(t.muted_foreground)
+                            .child(human_bytes(img.size)),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(ui_kit::theme::SIZE_SMALL))
+                            .text_color(t.muted_foreground)
+                            .child(relative_age(img.created)),
+                    ),
+            );
+        }
+        list.into_any_element()
+    };
+
+    let selected_id = images.get(selected).map(|i| i.id.clone());
+    let layers_body = render_layers(app, cx, selected_id.as_deref());
+
+    let mut toolbar = w::h_flex()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(t.border)
+        .child(w::muted(
+            if images.is_empty() {
+                "Nothing to act on yet."
+            } else {
+                "Click an image to see its layers, or remove the selected one."
+            },
+            cx,
+        ))
+        .child(gpui::div().flex_1());
+    if !images.is_empty() {
+        toolbar = toolbar
+            .child(
+                w::button_icon(
+                    "images-remove",
+                    "icons/trash.svg",
+                    "Remove selected",
+                    w::Btn::Subtle,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.request_delete(cx))),
+            )
+            .child(
+                w::button_icon(
+                    "images-prune",
+                    "icons/trash.svg",
+                    "Prune unused",
+                    w::Btn::Ghost,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.prune(PruneKind::Images, cx))),
+            );
+    }
+
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .child(crate::views::chrome_header(
+            app,
+            cx,
+            Panel::Images,
+            images.len(),
+        ))
+        .child(toolbar)
+        .child(body)
+        .child(layers_body)
+        .into_any_element()
 }
 
-impl ImagesView {
-    fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a ImageSummary> {
-        let filter = state.filter.trim();
-        state
-            .images
-            .iter()
-            .filter(|image| {
-                fuzzy_match(image.display_name(), filter) || fuzzy_match(&image.id, filter)
-            })
-            .collect()
+fn render_layers(
+    app: &RustyDocker,
+    cx: &mut Context<RustyDocker>,
+    selected_id: Option<&str>,
+) -> gpui::AnyElement {
+    let t = cx.theme().clone();
+    let Some(layers) = app.state.layers.as_ref() else {
+        return gpui::div().into_any_element();
+    };
+    if selected_id.is_some() && layers.image != selected_id.unwrap() {
+        return gpui::div().into_any_element();
     }
-
-    fn step(&mut self, state: &AppState, delta: isize) {
-        let rows = self.filtered(state);
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
-            .selected
-            .as_deref()
-            .and_then(|id| rows.iter().position(|image| image.id == id));
-        let next = match current {
-            Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.selected = Some(rows[next].id.clone());
+    if layers.layers.is_empty() {
+        return gpui::div().into_any_element();
     }
-}
-
-impl PanelView for ImagesView {
-    fn draw_list(&mut self, ui: &mut Ui, state: &mut AppState, _out: &mut Vec<Request>) {
-        ui.horizontal(|ui| {
-            section(ui, "IMAGES");
-            right_label(ui, format!("{}", state.images.len()));
-        });
-        filter_box(ui, state);
-        ui.separator();
-
-        let rows = self.filtered(state);
-        if self.selected.is_none()
-            && preselect_for_screenshot()
-            && let Some(first) = rows.first()
-        {
-            self.selected = Some(first.id.clone());
-        }
-        let selected = self.selected.clone();
-        let mut clicked: Option<String> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    empty_state(ui, "no images", "pull one with docker pull");
-                }
-                for image in rows {
-                    let is_selected = selected.as_deref() == Some(image.id.as_str());
-                    let right = format!(
-                        "{} · {}",
-                        human_bytes(image.size),
-                        relative_age(image.created)
-                    );
-                    let response = resource_row(
-                        ui,
-                        is_selected,
-                        image.display_name(),
-                        &right,
-                        None,
-                        if is_selected {
-                            theme::TEXT
-                        } else {
-                            theme::MUTED
-                        },
-                    );
-                    if response.clicked() {
-                        clicked = Some(image.id.clone());
-                    }
-                }
-            });
-        if let Some(id) = clicked {
-            self.layers_for = None;
-            self.selected = Some(id);
-            state.layers = None;
-        }
+    let col = w::v_flex()
+        .h(px(240.0))
+        .flex_none()
+        .min_h_0()
+        .p_3()
+        .gap_1()
+        .border_t_1()
+        .border_color(t.border)
+        .child(w::section_label("layers", cx));
+    let mut list = w::v_flex()
+        .id("image-layers")
+        .flex_1()
+        .min_h_0()
+        .gap_1()
+        .overflow_y_scroll();
+    for (i, layer) in layers.layers.iter().enumerate() {
+        list = list.child(
+            w::h_flex()
+                .gap_2()
+                .text_size(px(ui_kit::theme::SIZE_SMALL))
+                .child(
+                    gpui::div()
+                        .w(px(80.0))
+                        .text_color(t.muted_foreground)
+                        .font_family(t.mono_font_family.clone())
+                        .child(crate::views::truncate(&layer.id, 14)),
+                )
+                .child(
+                    gpui::div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(crate::views::truncate(&layer.created_by, 80)),
+                )
+                .child(
+                    gpui::div()
+                        .w(px(70.0))
+                        .text_color(t.muted_foreground)
+                        .child(crate::views::human_bytes(layer.size)),
+                )
+                .id(gpui::ElementId::Name(format!("layer-{i}").into())),
+        );
     }
-
-    fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        let Some(selected) = self.selected.clone() else {
-            empty_state(
-                ui,
-                "no image selected",
-                "click an image on the left to inspect or remove",
-            );
-            return;
-        };
-        let Some(image) = state.images.iter().find(|i| i.id == selected).cloned() else {
-            self.selected = None;
-            empty_state(
-                ui,
-                "image is gone",
-                "the list refreshes every couple of seconds",
-            );
-            return;
-        };
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(image.display_name())
-                    .size(15.0)
-                    .strong()
-                    .color(theme::TEXT),
-            );
-            ui.label(RichText::new(image.short_id()).color(theme::MUTED));
-        });
-        ui.horizontal(|ui| {
-            if ui.button("remove").clicked() {
-                state.confirm = Some(Confirm {
-                    title: "Remove image".to_owned(),
-                    body: format!("Remove {}?", image.display_name()),
-                    confirm_label: "remove".to_owned(),
-                    request: Request::ImageAction {
-                        id: image.id.clone(),
-                        action: ImageAction::Remove,
-                    },
-                });
-            }
-            if ui.button("inspect").clicked() {
-                out.push(Request::Inspect(docker_core::InspectTarget::Image(
-                    image.id.clone(),
-                )));
-            }
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} containers",
-                    human_bytes(image.size),
-                    image.containers
-                ))
-                .small()
-                .color(theme::MUTED),
-            );
-        });
-        ui.separator();
-
-        if self.layers_for.as_deref() != Some(image.id.as_str()) {
-            self.layers_for = Some(image.id.clone());
-            out.push(Request::ImageLayers(image.id.clone()));
-        }
-
-        let layers = state
-            .layers
-            .as_ref()
-            .filter(|layers| layers.image == image.id);
-        match layers {
-            Some(layers) if !layers.layers.is_empty() => {
-                section(ui, "LAYERS");
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Grid::new("image-layers")
-                            .num_columns(3)
-                            .spacing([18.0, 4.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for label in ["layer", "created by", "size"] {
-                                    ui.label(RichText::new(label).small().color(theme::MUTED));
-                                }
-                                ui.end_row();
-                                for layer in &layers.layers {
-                                    ui.label(
-                                        RichText::new(truncate(&layer.id, 20))
-                                            .monospace()
-                                            .small()
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.label(
-                                        RichText::new(truncate(&layer.created_by, 72))
-                                            .monospace()
-                                            .small()
-                                            .color(theme::TEXT),
-                                    );
-                                    ui.label(
-                                        RichText::new(human_bytes(layer.size))
-                                            .small()
-                                            .color(theme::MUTED),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            }
-            _ => {
-                ui.label(
-                    RichText::new("loading layer history…")
-                        .small()
-                        .color(theme::MUTED),
-                );
-            }
-        }
-    }
-
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        if ui.ctx().memory(|m| m.focused().is_some()) {
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::J) || i.key_pressed(Key::ArrowDown)) {
-            self.step(state, 1);
-        }
-        if ui.input(|i| i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp)) {
-            self.step(state, -1);
-        }
-        if ui.input(|i| i.key_pressed(Key::D))
-            && let Some(id) = self.selected.clone()
-            && let Some(image) = state.images.iter().find(|image| image.id == id)
-        {
-            state.confirm = Some(Confirm {
-                title: "Remove image".to_owned(),
-                body: format!("Remove {}?", image.display_name()),
-                confirm_label: "remove".to_owned(),
-                request: Request::ImageAction {
-                    id: id.clone(),
-                    action: ImageAction::Remove,
-                },
-            });
-        }
-        if ui.input(|i| i.key_pressed(Key::I))
-            && let Some(id) = self.selected.clone()
-        {
-            out.push(Request::Inspect(docker_core::InspectTarget::Image(id)));
-        }
-    }
-
-    fn hint(&self) -> &'static str {
-        "click rows to select · buttons above act on the selection · / filter"
-    }
-
-    fn clear_selection(&mut self) {
-        self.selected = None;
-        self.layers_for = None;
-    }
+    col.child(list).into_any_element()
 }

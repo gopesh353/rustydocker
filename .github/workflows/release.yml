@@ -30,14 +30,20 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install GPUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libssl-dev libzstd-dev clang \
+            mesa-vulkan-drivers
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
         run: cargo build --release
-        # No system packages needed: the dependency tree is pure Rust.
-        # X11/Wayland/GL libraries are dlopen'd at runtime and exist on
-        # any desktop distro, so they are not bundled or required here.
 
       - name: Build AppImage
         run: ./scripts/build-appimage.sh

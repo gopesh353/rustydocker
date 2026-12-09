@@ -1,10 +1,10 @@
 [package]
 name = "ui-kit"
-description = "Minimal dark, monospace widgets for rustydocker"
+description = "GPUI design system for rustydocker"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-egui.workspace = true
+gpui-kit.workspace = true

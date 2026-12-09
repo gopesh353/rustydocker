@@ -1,104 +1,119 @@
-//! Log viewer. OWNER: worker W3 (virtualized, follow, wrap, search, copy).
+//! Live logs, virtualized, mono.
 
-use docker_core::{LogOptions, LogStream, Request};
-use eframe::egui::{self, RichText, TextStyle, Ui};
-use ui_kit::theme;
+use docker_core::LogStream;
+use gpui::prelude::*;
+use gpui::{Context, UniformListScrollHandle, px, uniform_list};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::AppState;
+use crate::app::RustyDocker;
 
-pub fn show(ui: &mut Ui, state: &mut AppState, container_id: &str, out: &mut Vec<Request>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{} lines", state.logs.len()))
-                .small()
-                .color(theme::MUTED),
-        );
-        if ui.button("tail").clicked() {
-            out.push(Request::WatchLogs {
-                container: container_id.to_owned(),
-                opts: LogOptions::default(),
-            });
-        }
-        let follow = state.logs_follow;
-        if ui
-            .selectable_label(follow, RichText::new("follow").small())
-            .clicked()
-        {
-            state.logs_follow = !follow;
-        }
-        if ui.button("clear").clicked() {
-            state.logs.clear();
-        }
-        if ui.button("copy").clicked() {
-            let text = state
-                .logs
-                .lines()
-                .map(|line| line.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            ui.ctx().copy_text(text);
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut state.logs_search)
-                .hint_text("search")
-                .desired_width(200.0),
-        );
-    });
-    ui.separator();
+pub fn render(
+    app: &RustyDocker,
+    cx: &mut Context<RustyDocker>,
+    _container: &str,
+) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let mono_family = t.mono_font_family.clone();
+    let logs = &app.state.logs;
+    let needle = app.state.logs_search.trim().to_ascii_lowercase();
 
-    if state.logs.is_empty() {
-        ui.label(
-            RichText::new("no logs yet — press tail to stream from the container")
-                .small()
-                .color(theme::MUTED),
-        );
-        return;
+    // snapshot filtered lines
+    let mut lines: Vec<(Option<i64>, LogStream, String)> = Vec::new();
+    for line in logs.lines() {
+        if !needle.is_empty() && !line.text.to_ascii_lowercase().contains(&needle) {
+            continue;
+        }
+        lines.push((line.ts, line.stream, line.text.clone()));
     }
 
-    let needle = state.logs_search.trim().to_ascii_lowercase();
-    let matches: Option<Vec<usize>> = if needle.is_empty() {
-        None
-    } else {
-        Some(
-            state
-                .logs
-                .lines()
-                .enumerate()
-                .filter(|(_, line)| line.text.to_ascii_lowercase().contains(&needle))
-                .map(|(index, _)| index)
-                .collect(),
+    let count = lines.len();
+    let lines = std::sync::Arc::new(lines);
+    let scroll: UniformListScrollHandle = app.logs_scroll.clone();
+    let fg = t.foreground;
+    let muted = t.muted_foreground;
+    // Stderr lines stay monochrome; colour is reserved for status dots.
+    let err = t.muted_foreground;
+
+    let search = w::h_flex()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .border_b_1()
+        .border_color(t.border)
+        .child(
+            gpui::div()
+                .flex_1()
+                .child(gpui_kit::component::input::Input::new(&app.logs_search).cleanable(true)),
         )
-    };
-    let rows = matches
-        .as_ref()
-        .map(Vec::len)
-        .unwrap_or_else(|| state.logs.len());
-    if rows == 0 {
-        ui.label(
-            RichText::new(format!("no lines match \"{}\"", state.logs_search.trim()))
-                .small()
-                .color(theme::MUTED),
+        .child(w::muted(format!("{count} lines"), cx))
+        .child(
+            w::button(
+                "follow",
+                if app.state.logs_follow {
+                    "Auto-scroll on"
+                } else {
+                    "Auto-scroll off"
+                },
+                if app.state.logs_follow {
+                    w::Btn::Accent
+                } else {
+                    w::Btn::Ghost
+                },
+                cx,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.logs_follow = !this.state.logs_follow;
+                if this.state.logs_follow {
+                    this.logs_scroll.scroll_to_bottom();
+                }
+                cx.notify();
+            })),
         );
-        return;
-    }
 
-    let row_height = ui.text_style_height(&TextStyle::Monospace);
-    let follow = state.logs_follow;
-    let logs = &state.logs;
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .stick_to_bottom(follow)
-        .show_rows(ui, row_height, rows, |ui, range| {
-            for row in range {
-                let index = matches.as_ref().map(|matches| matches[row]).unwrap_or(row);
-                let Some(line) = logs.get(index) else {
-                    continue;
-                };
-                let color = match line.stream {
-                    LogStream::Stderr => theme::RED,
-                    LogStream::Stdout => theme::TEXT,
-                };
-                ui.label(RichText::new(&line.text).monospace().color(color));
-            }
-        });
+    let list = uniform_list("logs", count, move |range, _window, _cx| {
+        let mut out = Vec::with_capacity(range.len());
+        for ix in range {
+            let (ts, stream, text) = lines[ix].clone();
+            let stamp = ts.map(|_| String::new()).unwrap_or_default();
+            let _ = stamp;
+            let color = match stream {
+                LogStream::Stderr => err,
+                LogStream::Stdout => fg,
+            };
+            out.push(
+                gpui::div()
+                    .h(px(18.0))
+                    .px_3()
+                    .font_family(mono_family.clone())
+                    .text_size(px(12.0))
+                    .text_color(color)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(gpui::div().text_color(muted).child(stream_badge(stream)))
+                    .child(gpui::div().flex_1().min_w_0().truncate().child(text)),
+            );
+        }
+        out
+    })
+    .track_scroll(&scroll)
+    .flex_1()
+    .w_full();
+
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .child(search)
+        .child(list)
+        .into_any_element()
+}
+
+fn stream_badge(stream: LogStream) -> &'static str {
+    match stream {
+        LogStream::Stdout => "out",
+        LogStream::Stderr => "err",
+    }
 }

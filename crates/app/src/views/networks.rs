@@ -1,229 +1,137 @@
-//! Networks panel. OWNER: worker W4.
+//! Networks panel.
 
-use docker_core::{NetworkAction, NetworkSummary, Request};
-use eframe::egui::{self, Key, RichText, Ui};
-use ui_kit::theme;
+use docker_core::{Panel, PruneKind};
+use gpui::prelude::*;
+use gpui::{Context, px};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::{AppState, Confirm};
-use crate::views::{
-    PanelView, empty_state, filter_box, fuzzy_match, preselect_for_screenshot, resource_row,
-    right_label, section, truncate,
-};
+use crate::app::RustyDocker;
+use crate::views::{filtered_networks, truncate};
 
-#[derive(Default)]
-pub struct NetworksView {
-    selected: Option<String>,
-}
+pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let muted = t.muted;
+    let networks = filtered_networks(app);
+    let selected = app.selected_index(Panel::Networks);
 
-impl NetworksView {
-    fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a NetworkSummary> {
-        let filter = state.filter.trim();
-        state
-            .networks
-            .iter()
-            .filter(|network| {
-                fuzzy_match(&network.name, filter) || fuzzy_match(&network.driver, filter)
-            })
-            .collect()
-    }
-
-    fn step(&mut self, state: &AppState, delta: isize) {
-        let rows = self.filtered(state);
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
-            .selected
-            .as_deref()
-            .and_then(|id| rows.iter().position(|network| network.id == id));
-        let next = match current {
-            Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.selected = Some(rows[next].id.clone());
-    }
-}
-
-impl PanelView for NetworksView {
-    fn draw_list(&mut self, ui: &mut Ui, state: &mut AppState, _out: &mut Vec<Request>) {
-        ui.horizontal(|ui| {
-            section(ui, "NETWORKS");
-            right_label(ui, format!("{}", state.networks.len()));
-        });
-        filter_box(ui, state);
-        ui.separator();
-
-        let rows = self.filtered(state);
-        if self.selected.is_none()
-            && preselect_for_screenshot()
-            && let Some(first) = rows.first()
-        {
-            self.selected = Some(first.id.clone());
-        }
-        let selected = self.selected.clone();
-        let mut clicked: Option<String> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    empty_state(ui, "no networks", "compose creates one per project");
-                }
-                for network in rows {
-                    let is_selected = selected.as_deref() == Some(network.id.as_str());
-                    let right = if network.subnets.is_empty() {
-                        network.driver.clone()
+    let body = if networks.is_empty() {
+        w::empty_state(
+            "icons/network.svg",
+            "No networks yet",
+            "Docker creates networks automatically for most projects.",
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let mut list = w::v_flex()
+            .id("networks-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (idx, net) in networks.iter().enumerate() {
+            let is_sel = idx == selected;
+            list = list.child(
+                gpui::div()
+                    .id(gpui::ElementId::Name(format!("network-{idx}").into()))
+                    .h(px(38.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(if is_sel {
+                        t.muted
                     } else {
-                        format!("{} · {}", network.driver, network.subnets.len())
-                    };
-                    let response = resource_row(
-                        ui,
-                        is_selected,
-                        &network.name,
-                        &right,
-                        None,
-                        if is_selected {
-                            theme::TEXT
-                        } else {
-                            theme::MUTED
-                        },
-                    );
-                    if response.clicked() {
-                        clicked = Some(network.id.clone());
-                    }
-                }
-            });
-        if let Some(id) = clicked {
-            self.selected = Some(id);
-        }
-    }
-
-    fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        let Some(selected) = self.selected.clone() else {
-            empty_state(
-                ui,
-                "no network selected",
-                "click a network on the left to inspect or remove",
+                        gpui::transparent_black()
+                    })
+                    .border_l_2()
+                    .border_color(if is_sel {
+                        t.primary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| s.bg(muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_selected(Panel::Networks, idx);
+                        cx.notify();
+                    }))
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(ui_kit::theme::SIZE_BASE))
+                            .truncate()
+                            .child(truncate(&net.name, 48)),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(ui_kit::theme::SIZE_SMALL))
+                            .text_color(t.muted_foreground)
+                            .child(net.driver.clone()),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(ui_kit::theme::SIZE_SMALL))
+                            .text_color(t.muted_foreground)
+                            .child(net.scope.clone()),
+                    ),
             );
-            return;
-        };
-        let Some(network) = state.networks.iter().find(|n| n.id == selected).cloned() else {
-            self.selected = None;
-            empty_state(
-                ui,
-                "network is gone",
-                "the list refreshes every couple of seconds",
+        }
+        list.into_any_element()
+    };
+
+    let mut toolbar = w::h_flex()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(t.border)
+        .child(w::muted(
+            if networks.is_empty() {
+                "Nothing to act on yet."
+            } else {
+                "Click a network to select it, then remove it or prune unused networks."
+            },
+            cx,
+        ))
+        .child(gpui::div().flex_1());
+    if !networks.is_empty() {
+        toolbar = toolbar
+            .child(
+                w::button_icon(
+                    "networks-remove",
+                    "icons/trash.svg",
+                    "Remove selected",
+                    w::Btn::Subtle,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.request_delete(cx))),
+            )
+            .child(
+                w::button_icon(
+                    "networks-prune",
+                    "icons/trash.svg",
+                    "Prune unused",
+                    w::Btn::Ghost,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.prune(PruneKind::Networks, cx))),
             );
-            return;
-        };
-
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&network.name)
-                    .size(15.0)
-                    .strong()
-                    .color(theme::TEXT),
-            );
-            ui.label(RichText::new(network.short_id()).color(theme::MUTED));
-        });
-        ui.horizontal(|ui| {
-            if ui.button("remove").clicked() {
-                state.confirm = Some(Confirm {
-                    title: "Remove network".to_owned(),
-                    body: format!("Remove {}?", network.name),
-                    confirm_label: "remove".to_owned(),
-                    request: Request::NetworkAction {
-                        id: network.id.clone(),
-                        action: NetworkAction::Remove,
-                    },
-                });
-            }
-            if ui.button("inspect").clicked() {
-                out.push(Request::Inspect(docker_core::InspectTarget::Network(
-                    network.id.clone(),
-                )));
-            }
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            meta(ui, "driver", &network.driver);
-            meta(ui, "scope", &network.scope);
-            meta(ui, "internal", if network.internal { "yes" } else { "no" });
-            meta(ui, "containers", &network.containers.to_string());
-        });
-        ui.horizontal_wrapped(|ui| {
-            if let Some(driver) = &network.ipam_driver {
-                meta(ui, "ipam", driver);
-            }
-            if !network.subnets.is_empty() {
-                meta(ui, "subnets", &network.subnets.join(", "));
-            }
-            if !network.gateways.is_empty() {
-                meta(ui, "gateways", &network.gateways.join(", "));
-            }
-            if !network.ip_ranges.is_empty() {
-                meta(ui, "ip range", &network.ip_ranges.join(", "));
-            }
-        });
-        if !network.connected.is_empty() {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("CONNECTED CONTAINERS")
-                    .small()
-                    .color(theme::MUTED),
-            );
-            for name in &network.connected {
-                ui.label(RichText::new(name).monospace().small().color(theme::TEXT));
-            }
-        }
     }
 
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        if ui.ctx().memory(|m| m.focused().is_some()) {
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::J) || i.key_pressed(Key::ArrowDown)) {
-            self.step(state, 1);
-        }
-        if ui.input(|i| i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp)) {
-            self.step(state, -1);
-        }
-        if ui.input(|i| i.key_pressed(Key::D))
-            && let Some(id) = self.selected.clone()
-            && let Some(network) = state.networks.iter().find(|network| network.id == id)
-        {
-            state.confirm = Some(Confirm {
-                title: "Remove network".to_owned(),
-                body: format!("Remove {}?", network.name),
-                confirm_label: "remove".to_owned(),
-                request: Request::NetworkAction {
-                    id: id.clone(),
-                    action: NetworkAction::Remove,
-                },
-            });
-        }
-        if ui.input(|i| i.key_pressed(Key::I))
-            && let Some(id) = self.selected.clone()
-        {
-            out.push(Request::Inspect(docker_core::InspectTarget::Network(id)));
-        }
-    }
-
-    fn hint(&self) -> &'static str {
-        "click rows to select · buttons above act on the selection · / filter"
-    }
-
-    fn clear_selection(&mut self) {
-        self.selected = None;
-    }
-}
-
-fn meta(ui: &mut Ui, key: &str, value: &str) {
-    ui.label(RichText::new(key).small().color(theme::MUTED));
-    let budget = (ui.available_width() / 7.0).max(8.0) as usize;
-    ui.label(
-        RichText::new(truncate(value, budget))
-            .small()
-            .color(theme::TEXT),
-    );
-    ui.add_space(10.0);
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .child(crate::views::chrome_header(
+            app,
+            cx,
+            Panel::Networks,
+            networks.len(),
+        ))
+        .child(toolbar)
+        .child(body)
+        .into_any_element()
 }

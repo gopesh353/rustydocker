@@ -1,218 +1,131 @@
-//! Volumes panel. OWNER: worker W4.
+//! Volumes panel.
 
-use docker_core::{Request, VolumeAction, VolumeSummary};
-use eframe::egui::{self, Key, RichText, Ui};
-use ui_kit::theme;
+use docker_core::{Panel, PruneKind};
+use gpui::prelude::*;
+use gpui::{Context, px};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::{AppState, Confirm};
-use crate::views::{
-    PanelView, empty_state, filter_box, fuzzy_match, human_bytes, preselect_for_screenshot,
-    resource_row, right_label, section, truncate,
-};
+use crate::app::RustyDocker;
+use crate::views::{filtered_volumes, truncate};
 
-#[derive(Default)]
-pub struct VolumesView {
-    selected: Option<String>,
-}
+pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let muted = t.muted;
+    let volumes = filtered_volumes(app);
+    let selected = app.selected_index(Panel::Volumes);
 
-impl VolumesView {
-    fn filtered<'a>(&self, state: &'a AppState) -> Vec<&'a VolumeSummary> {
-        let filter = state.filter.trim();
-        state
-            .volumes
-            .iter()
-            .filter(|volume| fuzzy_match(&volume.name, filter))
-            .collect()
-    }
-
-    fn step(&mut self, state: &AppState, delta: isize) {
-        let rows = self.filtered(state);
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
-            .selected
-            .as_deref()
-            .and_then(|name| rows.iter().position(|volume| volume.name == name));
-        let next = match current {
-            Some(index) => (index as isize + delta).clamp(0, rows.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.selected = Some(rows[next].name.clone());
-    }
-}
-
-impl PanelView for VolumesView {
-    fn draw_list(&mut self, ui: &mut Ui, state: &mut AppState, _out: &mut Vec<Request>) {
-        ui.horizontal(|ui| {
-            section(ui, "VOLUMES");
-            right_label(ui, format!("{}", state.volumes.len()));
-        });
-        filter_box(ui, state);
-        ui.separator();
-
-        let rows = self.filtered(state);
-        if self.selected.is_none()
-            && preselect_for_screenshot()
-            && let Some(first) = rows.first()
-        {
-            self.selected = Some(first.name.clone());
-        }
-        let selected = self.selected.clone();
-        let mut clicked: Option<String> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    empty_state(ui, "no volumes", "containers create them on first run");
-                }
-                for volume in rows {
-                    let is_selected = selected.as_deref() == Some(volume.name.as_str());
-                    let right = match volume.size {
-                        Some(size) => format!(
-                            "{} · {}",
-                            human_bytes(size),
-                            volume
-                                .ref_count
-                                .map(|count| format!("{count} in use"))
-                                .unwrap_or_else(|| "unused".to_owned())
-                        ),
-                        None => volume.driver.clone(),
-                    };
-                    let response = resource_row(
-                        ui,
-                        is_selected,
-                        &volume.name,
-                        &right,
-                        None,
-                        if is_selected {
-                            theme::TEXT
-                        } else {
-                            theme::MUTED
-                        },
-                    );
-                    if response.clicked() {
-                        clicked = Some(volume.name.clone());
-                    }
-                }
-            });
-        if let Some(name) = clicked {
-            self.selected = Some(name);
-        }
-    }
-
-    fn draw_main(&mut self, ui: &mut Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        let Some(selected) = self.selected.clone() else {
-            empty_state(
-                ui,
-                "no volume selected",
-                "click a volume on the left to inspect or remove",
+    let body = if volumes.is_empty() {
+        w::empty_state(
+            "icons/hard-drive.svg",
+            "No volumes yet",
+            "Volumes are created by containers that need to keep data.",
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let mut list = w::v_flex()
+            .id("volumes-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (idx, vol) in volumes.iter().enumerate() {
+            let is_sel = idx == selected;
+            list = list.child(
+                gpui::div()
+                    .id(gpui::ElementId::Name(format!("volume-{idx}").into()))
+                    .h(px(38.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(if is_sel {
+                        t.muted
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_l_2()
+                    .border_color(if is_sel {
+                        t.primary
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(move |s| s.bg(muted))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_selected(Panel::Volumes, idx);
+                        cx.notify();
+                    }))
+                    .child(
+                        gpui::div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(ui_kit::theme::SIZE_BASE))
+                            .truncate()
+                            .child(truncate(&vol.name, 48)),
+                    )
+                    .child(
+                        gpui::div()
+                            .text_size(px(ui_kit::theme::SIZE_SMALL))
+                            .text_color(t.muted_foreground)
+                            .child(vol.driver.clone()),
+                    ),
             );
-            return;
-        };
-        let Some(volume) = state.volumes.iter().find(|v| v.name == selected).cloned() else {
-            self.selected = None;
-            empty_state(
-                ui,
-                "volume is gone",
-                "the list refreshes every couple of seconds",
+        }
+        list.into_any_element()
+    };
+
+    let mut toolbar = w::h_flex()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(t.border)
+        .child(w::muted(
+            if volumes.is_empty() {
+                "Nothing to act on yet."
+            } else {
+                "Click a volume to select it, then remove it or prune unused volumes."
+            },
+            cx,
+        ))
+        .child(gpui::div().flex_1());
+    if !volumes.is_empty() {
+        toolbar = toolbar
+            .child(
+                w::button_icon(
+                    "volumes-remove",
+                    "icons/trash.svg",
+                    "Remove selected",
+                    w::Btn::Subtle,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.request_delete(cx))),
+            )
+            .child(
+                w::button_icon(
+                    "volumes-prune",
+                    "icons/trash.svg",
+                    "Prune unused",
+                    w::Btn::Ghost,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.prune(PruneKind::Volumes, cx))),
             );
-            return;
-        };
-
-        let title_budget = (ui.available_width() / 9.0).max(12.0) as usize;
-        ui.label(
-            RichText::new(truncate(&volume.name, title_budget))
-                .size(15.0)
-                .strong()
-                .color(theme::TEXT),
-        );
-        ui.horizontal(|ui| {
-            if ui.button("remove").clicked() {
-                state.confirm = Some(Confirm {
-                    title: "Remove volume".to_owned(),
-                    body: format!("Remove {}? This cannot be undone.", volume.name),
-                    confirm_label: "remove".to_owned(),
-                    request: Request::VolumeAction {
-                        name: volume.name.clone(),
-                        action: VolumeAction::Remove,
-                    },
-                });
-            }
-            if ui.button("inspect").clicked() {
-                out.push(Request::Inspect(docker_core::InspectTarget::Volume(
-                    volume.name.clone(),
-                )));
-            }
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            meta(ui, "driver", &volume.driver);
-            if let Some(scope) = &volume.scope {
-                meta(ui, "scope", scope);
-            }
-            match (volume.size, volume.ref_count) {
-                (Some(size), Some(count)) => {
-                    meta(
-                        ui,
-                        "usage",
-                        &format!("{} · {count} containers", human_bytes(size)),
-                    );
-                }
-                (Some(size), None) => meta(ui, "size", &human_bytes(size)),
-                (None, Some(count)) => meta(ui, "in use by", &format!("{count} containers")),
-                (None, None) => meta(ui, "usage", "not reported by the daemon"),
-            }
-            meta(ui, "mountpoint", &volume.mountpoint);
-        });
     }
 
-    fn handle_keys(&mut self, ui: &Ui, state: &mut AppState, out: &mut Vec<Request>) {
-        if ui.ctx().memory(|m| m.focused().is_some()) {
-            return;
-        }
-        if ui.input(|i| i.key_pressed(Key::J) || i.key_pressed(Key::ArrowDown)) {
-            self.step(state, 1);
-        }
-        if ui.input(|i| i.key_pressed(Key::K) || i.key_pressed(Key::ArrowUp)) {
-            self.step(state, -1);
-        }
-        if ui.input(|i| i.key_pressed(Key::D))
-            && let Some(name) = self.selected.clone()
-        {
-            state.confirm = Some(Confirm {
-                title: "Remove volume".to_owned(),
-                body: format!("Remove {name}? This cannot be undone."),
-                confirm_label: "remove".to_owned(),
-                request: Request::VolumeAction {
-                    name,
-                    action: VolumeAction::Remove,
-                },
-            });
-        }
-        if ui.input(|i| i.key_pressed(Key::I))
-            && let Some(name) = self.selected.clone()
-        {
-            out.push(Request::Inspect(docker_core::InspectTarget::Volume(name)));
-        }
-    }
-
-    fn hint(&self) -> &'static str {
-        "click rows to select · buttons above act on the selection · / filter"
-    }
-
-    fn clear_selection(&mut self) {
-        self.selected = None;
-    }
-}
-
-fn meta(ui: &mut Ui, key: &str, value: &str) {
-    ui.label(RichText::new(key).small().color(theme::MUTED));
-    let budget = (ui.available_width() / 7.0).max(8.0) as usize;
-    ui.label(
-        RichText::new(truncate(value, budget))
-            .small()
-            .color(theme::TEXT),
-    );
-    ui.add_space(10.0);
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .child(crate::views::chrome_header(
+            app,
+            cx,
+            Panel::Volumes,
+            volumes.len(),
+        ))
+        .child(toolbar)
+        .child(body)
+        .into_any_element()
 }

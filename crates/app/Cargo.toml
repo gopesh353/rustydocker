@@ -13,8 +13,11 @@ path = "src/main.rs"
 [dependencies]
 docker-core = { path = "../../crates/docker-core" }
 ui-kit = { path = "../../crates/ui-kit" }
-eframe.workspace = true
-egui.workspace = true
+gpui-kit.workspace = true
+futures.workspace = true
+async-channel.workspace = true
+portable-pty = "0.9"
+alacritty_terminal = "0.26"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true

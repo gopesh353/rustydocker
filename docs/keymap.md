@@ -1,99 +1,66 @@
-# RustyDocker Keymap Reference
+# Using RustyDocker
 
-RustyDocker is keyboard-first. Every action can be performed without taking your hands off the keyboard.
-
----
-
-## Global Navigation
-
-| Key | Description |
-| :--- | :--- |
-| `1` | Focus **Projects** panel (docker-compose) |
-| `2` | Focus **Containers** panel |
-| `3` | Focus **Images** panel |
-| `4` | Focus **Volumes** panel |
-| `5` | Focus **Networks** panel |
-| `Tab` | Cycle through panels sequentially |
-| `[` | Switch to previous panel |
-| `]` | Switch to next panel |
-| `/` | Focus filter input bar (fuzzy search across names/IDs/tags) |
-| `b` | Open bulk prune / clean-up menu |
-| `c` | Open custom command menu |
-| `+` / `_` | Cycle screen mode: Normal / Half / Full-width detail view |
-| `F2` | Open interactive configuration editor |
-| `?` | Toggle in-app help overlay showing contextual bindings |
-| `Esc` | Clear active filter or close open overlay / modal |
-| `q` | Quit application |
+RustyDocker is **mouse-first**. Every action is a visible, labelled button; there
+are no keyboard shortcuts to learn. Text boxes (search, settings) still accept
+typing, of course.
 
 ---
 
-## Panel-Specific Keybindings
+## The layout
 
-### 1. Containers Panel (`2`)
-
-| Key | Description |
+| Area | What it does |
 | :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `g` | Jump to top of container list |
-| `G` | Jump to bottom of container list |
-| `m` | Switch to **Logs** tab (with auto-follow tail and live streaming) |
-| `a` | Attach / follow read-only log stream |
-| `s` | Start stopped container or Stop running container |
-| `r` | Restart container |
-| `p` | Pause / Unpause container |
-| `d` | Remove container (requires confirmation if running) |
-| `E` | Spawn interactive shell (`/bin/sh` or `/bin/bash`) in external terminal |
-| `i` | Switch to **Inspect** tab (formatted JSON inspection) |
-| `w` | Open container's first published HTTP port in default web browser |
-
-### 2. Images Panel (`3`)
-
-| Key | Description |
-| :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `d` | Remove selected image |
-| `b` | Prune dangling / untagged images |
-| `i` | Inspect image metadata and layer history |
-
-### 3. Volumes Panel (`4`)
-
-| Key | Description |
-| :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `d` | Remove selected volume |
-| `b` | Prune all unused volumes |
-| `i` | Inspect volume driver, mountpoint, and references |
-
-### 4. Networks Panel (`5`)
-
-| Key | Description |
-| :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `d` | Remove selected network |
-| `b` | Prune all unused networks |
-| `i` | Inspect network driver, IPAM configuration, and attached containers |
-
-### 5. Compose Projects Panel (`1`)
-
-| Key | Description |
-| :--- | :--- |
-| `j` / `Down` | Move selection down |
-| `k` / `Up` | Move selection up |
-| `u` | Run `compose up -d` for selected project |
-| `d` | Run `compose down` for selected project |
-| `r` | Run `compose restart` for selected project |
-| `m` | View logs for first service of project |
-| `i` | View compose project configuration and discovered services |
+| **Left rail** | Switches between Projects, Containers, Images, Volumes and Networks. The number shows how many items are in each section. |
+| **Title bar** | Theme toggle, Settings, and Help. |
+| **Panel header** | The section title, a one-line explanation, a search box, and a Refresh button. |
+| **Action row** | Buttons that act on the selected item, with plain-language labels. |
+| **Details** | Logs, Stats and Inspect tabs for the selected container. |
+| **Status bar** | What to do next, a colour legend, layout, refresh speed, and connection state. |
 
 ---
 
-## Overlays & Modals
+## Containers
 
-- **Help Overlay (`?`)**: Shows active panel commands first, followed by global shortcuts. Press `?` or `Esc` to dismiss.
-- **Bulk Prune Menu (`b`)**: Fast access to prune stopped containers, dangling images, unused volumes, and unused networks.
-- **Config Editor (`F2`)**: In-app viewer and editor for `~/.config/rustydocker/config.toml` (auto-refresh frequency, theme overrides, custom commands).
-- **Custom Commands (`c`)**: Execute custom shell commands defined in configuration against selected container.
+1. Click a container in the list.
+2. Use the buttons above its details:
+   - **Start** / **Stop** — run or stop the container.
+   - **Restart** — stop and start it again.
+   - **Pause** / **Resume** — freeze it without stopping it.
+   - **Open terminal** — open a lightweight shell inside the running container, in a Terminal tab in the app. Type a command and press Enter (or click Run); scrollback appears in place. No external terminal window.
+   - **Run command…** — run one of your saved commands inside it.
+   - **Open in browser** — open its first published HTTP port.
+   - **Remove** — delete it (asks for confirmation).
+3. Use the **Logs**, **Stats**, **Inspect** and **Terminal** tabs to look inside.
+
+## Compose projects
+
+1. Click a project.
+2. Use **Start**, **Stop** or **Restart** to act on all of its services.
+3. **View logs** switches to the Containers section and streams the first
+   service's logs.
+
+## Images, volumes and networks
+
+1. Click an item to select it. Clicking an image also shows its layers.
+2. Use **Remove selected** to delete it, or **Prune unused** to clean up things
+   Docker no longer needs.
+
+---
+
+## Overlays
+
+- **Help** (title bar) — the same guide, always available.
+- **Settings** (title bar) — refresh interval and whether stopped containers are
+  listed. Changes are saved to `~/.config/rustydocker/config.toml`.
+- **Remove / Clean up** — destructive actions always show a confirmation dialog
+  with the item name. Click **Cancel** or the dimmed background to back out.
+
+## Status colours
+
+| Dot | Meaning |
+| :--- | :--- |
+| Green | Running normally |
+| Amber | Paused or restarting |
+| Grey | Stopped |
+
+Colour is used **only** for these dots. Everything else is black, white and grey.

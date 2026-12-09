@@ -1,82 +1,191 @@
-//! JSON inspect viewer. OWNER: worker W4 (pretty JSON, search, copy).
+//! Inspect JSON viewer: flattened, searchable.
 
-use docker_core::{InspectTarget, Request};
-use eframe::egui::{self, RichText, Ui};
-use ui_kit::theme;
+use gpui::prelude::*;
+use gpui::{Context, px};
+use gpui_kit::component::ActiveTheme as _;
+use ui_kit::widgets as w;
 
-use crate::state::AppState;
+use crate::app::RustyDocker;
 
-pub fn show(ui: &mut Ui, state: &mut AppState, target: InspectTarget, out: &mut Vec<Request>) {
-    let expected_title = format!("{} {}", target.kind(), target.id());
-    if let Some(view) = &state.inspect
-        && view.title != expected_title
-    {
-        state.inspect = None;
-        state.inspect_search.clear();
+pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElement {
+    let t = cx.theme().clone();
+    let mono = t.mono_font_family.clone();
+    let needle = app.state.inspect_search.trim().to_ascii_lowercase();
+
+    let title = app
+        .state
+        .inspect
+        .as_ref()
+        .map(|i| i.title.clone())
+        .unwrap_or_else(|| "inspect".into());
+    let json = app
+        .state
+        .inspect
+        .as_ref()
+        .map(|i| i.json.clone())
+        .unwrap_or_default();
+
+    // flatten JSON into rows
+    let mut rows: Vec<(u16, String, String)> = Vec::new();
+    match serde_json::from_str::<serde_json::Value>(&json) {
+        Ok(v) => flatten("", &v, 0, &mut rows),
+        Err(_) => rows.push((0, String::new(), json.clone())),
     }
+    let filtered: Vec<(u16, String, String)> = if needle.is_empty() {
+        rows
+    } else {
+        rows.into_iter()
+            .filter(|(_, k, v)| {
+                k.to_ascii_lowercase().contains(&needle) || v.to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    };
 
-    ui.horizontal(|ui| {
-        if ui.button("load").clicked() {
-            out.push(Request::Inspect(target.clone()));
-        }
-        if let Some(view) = &state.inspect
-            && ui.button("copy").clicked()
-        {
-            ui.ctx().copy_text(view.json.clone());
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut state.inspect_search)
-                .hint_text("search")
-                .desired_width(220.0),
-        );
-    });
-    ui.separator();
+    let search = w::h_flex()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .border_b_1()
+        .border_color(t.border)
+        .child(
+            gpui::div()
+                .flex_1()
+                .child(gpui_kit::component::input::Input::new(&app.inspect_search).cleanable(true)),
+        )
+        .child(w::muted(format!("{} fields", filtered.len()), cx))
+        .child(w::button("copy", "Copy JSON", w::Btn::Ghost, cx).on_click({
+            let json = json.clone();
+            cx.listener(move |_, _, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(json.clone()));
+            })
+        }));
 
-    match &state.inspect {
-        Some(view) => {
-            ui.label(RichText::new(&view.title).small().color(theme::MUTED));
-            let needle = state.inspect_search.trim().to_ascii_lowercase();
-            egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if needle.is_empty() {
-                        ui.monospace(&view.json);
-                        return;
-                    }
-                    let mut shown = 0usize;
-                    for (number, line) in view.json.lines().enumerate() {
-                        if !line.to_ascii_lowercase().contains(&needle) {
-                            continue;
-                        }
-                        shown += 1;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{:>5}", number + 1))
-                                    .monospace()
-                                    .small()
-                                    .color(theme::MUTED),
-                            );
-                            ui.monospace(line);
-                        });
-                    }
-                    if shown == 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "no lines match \"{}\"",
-                                state.inspect_search.trim()
-                            ))
-                            .small()
-                            .color(theme::MUTED),
-                        );
-                    }
-                });
-        }
-        None => {
-            ui.label(
-                RichText::new("nothing loaded yet")
-                    .small()
-                    .color(theme::MUTED),
+    let body = if app.state.inspect.is_none() {
+        w::empty_state(
+            "icons/code-xml.svg",
+            "Nothing to inspect",
+            "Select a container to see its raw Docker details.",
+            cx,
+        )
+        .into_any_element()
+    } else {
+        let mut list = w::v_flex()
+            .id("inspect-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3();
+        for (i, (depth, key, value)) in filtered.iter().enumerate() {
+            list = list.child(
+                gpui::div()
+                    .id(gpui::ElementId::Name(format!("kv-{i}").into()))
+                    .h(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(8.0 + 12.0 * *depth as f32))
+                    .font_family(mono.clone())
+                    .text_size(px(12.0))
+                    .child(gpui::div().text_color(t.accent).child(if key.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{key}:")
+                    }))
+                    .child(
+                        gpui::div()
+                            .text_color(t.muted_foreground)
+                            .truncate()
+                            .child(value.clone()),
+                    ),
             );
         }
+        list.into_any_element()
+    };
+
+    w::v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .child(
+            w::h_flex()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(t.border)
+                .child(
+                    gpui::div()
+                        .text_size(px(12.0))
+                        .text_color(t.muted_foreground)
+                        .child(title),
+                ),
+        )
+        .child(search)
+        .child(body)
+        .into_any_element()
+}
+
+fn flatten(
+    prefix: &str,
+    value: &serde_json::Value,
+    depth: u16,
+    out: &mut Vec<(u16, String, String)>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match v {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        out.push((
+                            depth,
+                            key.clone(),
+                            if v.is_object() {
+                                "{".into()
+                            } else {
+                                "[".into()
+                            },
+                        ));
+                        flatten(&key, v, depth + 1, out);
+                    }
+                    _ => out.push((depth, key, scalar(v))),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                let key = format!("{prefix}[{i}]");
+                match v {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        out.push((
+                            depth,
+                            key.clone(),
+                            if v.is_object() {
+                                "{".into()
+                            } else {
+                                "[".into()
+                            },
+                        ));
+                        flatten(&key, v, depth + 1, out);
+                    }
+                    _ => out.push((depth, key, scalar(v))),
+                }
+            }
+        }
+        _ => out.push((depth, prefix.to_owned(), scalar(value))),
+    }
+}
+
+fn scalar(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "null".into(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => v.to_string(),
     }
 }

@@ -5,7 +5,7 @@
 <h1 align="center">RustyDocker</h1>
 
 <p align="center">
-  <strong>A blazing fast, minimalist desktop UI for Docker built in pure Rust with egui.</strong>
+  <strong>A blazing fast, minimalist desktop UI for Docker built in pure Rust with GPUI.</strong>
 </p>
 
 <p align="center">
@@ -19,20 +19,21 @@
 
 ## Overview
 
-**RustyDocker** brings the beloved keyboard-first simplicity and speed of [lazydocker](https://github.com/jesseduffield/lazydocker) into a native, high-performance desktop application powered by [egui](https://github.com/emilk/egui) and [bollard](https://github.com/fussybeaver/bollard).
+**RustyDocker** brings the simplicity and speed of [lazydocker](https://github.com/jesseduffield/lazydocker) into a native, high-performance desktop application powered by [GPUI Kit](https://gpui-kit.com) and [bollard](https://github.com/fussybeaver/bollard).
 
-Designed for developers who want instant responsiveness, low memory overhead, and smooth real-time telemetry without heavy Electron bloat.
+Designed for developers who want instant responsiveness, low memory overhead, and smooth real-time telemetry without heavy Electron bloat — and for anyone opening Docker for the first time.
 
 ### Highlights
 
 - **⚡ Blazing Fast & Lightweight**: 12 MB standalone release binary, sub-second startup, ~0-1% idle CPU.
-- **⌨️ Keyboard-First Workflow**: Full Vim-style bindings (`j`/`k`, `g`/`G`, `1`..`5`), contextual shortcuts, and instant help overlay (`?`).
+- **🖱️ Mouse-First Interface**: Every action is a labelled button. Nothing to memorise, no keyboard shortcuts required.
+- **◼️ Monochrome Deep-Dark Theme**: Strictly black, white and grey, with colour reserved for small running / paused / stopped dots.
 - **📦 Complete Docker Ecosystem**: First-class support for Containers, Docker Compose projects, Images, Volumes, and Networks.
 - **📜 Live Log Streaming**: Low-latency, non-blocking log tailing with auto-follow, search, and buffer virtualization.
 - **📊 Real-time Telemetry**: Dynamic CPU and memory sparkline monitors updated via Docker daemon stats streams.
-- **🔍 Fuzzy Filtering**: Press `/` to filter lists instantly across names, IDs, image tags, and drivers.
-- **🧹 Bulk Operations**: Clean up stopped containers, dangling images, unused volumes, and networks with a single keystroke (`b`).
-- **⚙️ In-App Configuration**: View and edit configuration (`~/.config/rustydocker/config.toml`) directly from the UI (`F2`).
+- **🔍 Search as You Type**: Filter lists instantly across names, IDs, image tags, and drivers.
+- **🧹 One-Click Clean-Up**: Remove selected items or prune unused images, volumes, and networks from visible buttons.
+- **⚙️ In-App Settings**: Adjust refresh speed and stopped-container visibility, then save, from the Settings button.
 - **🛡️ Safety-First Design**: Confirmation guards for destructive actions; zero guessing of compose working directories.
 
 ---
@@ -111,9 +112,9 @@ rustydocker/
 ├── crates/
 │   ├── docker-core/   # Async Docker client (bollard), background worker, channel actors
 │   ├── ui-kit/        # Reusable widgets (sparklines, tables, overlays, theme)
-│   └── app/           # Main egui/eframe desktop application & view controllers
+│   └── app/           # Main GPUI Kit desktop application & view controllers
 ├── assets/            # SVG icons and logos
-├── docs/              # In-depth guides and keymap reference
+├── docs/              # In-depth guides and the mouse-first UI guide
 └── scripts/           # CI gates, e2e test harnesses, and screenshot capture tooling
 ```
 
@@ -121,7 +122,7 @@ rustydocker/
 
 1. **Decoupled Engine & Render Loop**: The GUI render loop never blocks on Docker network/socket calls. A background tokio worker manages streaming logs, statistics, and async calls over typed message channels.
 2. **Buffer Virtualization**: Large log buffers and container lists are rendered using virtualized layout to guarantee steady 60 FPS even under heavy logging.
-3. **Pure Rust Immediate-Mode**: Built directly on `egui` and `eframe` with the Glow hardware-accelerated OpenGL/WebGL renderer for wide compatibility across Wayland and X11 on Linux, macOS, and Windows.
+3. **GPU-Accelerated Minimalist UI**: Built on `gpui-kit` (GPUI) with a custom monochrome hairline design system; Wayland/X11 on Linux, macOS, and Windows; a Vulkan driver is required.
 
 ---
 

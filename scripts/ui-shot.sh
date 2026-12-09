@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Capture a deterministic screenshot of the running app, with real daemon data.
-# Uses the app's own framebuffer capture (RUSTYDOCKER_SCREENSHOT), so no external
-# screenshot tool is needed.
+# Optional QA seeds: RUSTYDOCKER_PANEL, RUSTYDOCKER_THEME=light|dark,
+# RUSTYDOCKER_SELECT=1, RUSTYDOCKER_HELP=1, SHOT_DELAY.
+# GPUI has no in-process framebuffer hook, so render under Xvfb and grab the
+# root window with ImageMagick. Requires xvfb-run, imagemagick, and a Vulkan
+# driver (mesa-vulkan-drivers provides lavapipe `lvp_icd.json`).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -11,15 +14,17 @@ shift || true
 mkdir -p "$(dirname "$out")"
 rm -f "$out"
 
-RUSTYDOCKER_SCREENSHOT="$out" timeout 90 cargo run -p rustydocker --quiet -- "$@" >/dev/null 2>&1 || true
+cargo build -p rustydocker --quiet
 
-if [[ ! -s "$out" ]]; then
-  RUSTYDOCKER_SCREENSHOT="$out" WINIT_UNIX_BACKEND=x11 timeout 90 cargo run -p rustydocker --quiet >/dev/null 2>&1 || true
-fi
+BIN="$PWD/target/debug/rustydocker"
+OUT="$out" BIN="$BIN" xvfb-run -a -s "-screen 0 1280x800x24" bash -euo pipefail -c '
+  export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json
+  "$BIN" &
+  pid=$!
+  sleep "${SHOT_DELAY:-12}"
+  import -window root -silent "$OUT"
+  kill $pid 2>/dev/null || true
+'
 
-if [[ ! -s "$out" ]] && command -v xvfb-run >/dev/null 2>&1; then
-  RUSTYDOCKER_SCREENSHOT="$out" WAYLAND_DISPLAY= WINIT_UNIX_BACKEND=x11 xvfb-run -a timeout 90 cargo run -p rustydocker --quiet >/dev/null 2>&1 || true
-fi
-
-[[ -s "$out" ]] || { echo "screenshot failed on both Wayland and X11" >&2; exit 1; }
+[[ -s "$out" ]] || { echo "screenshot failed" >&2; exit 1; }
 echo "$out"

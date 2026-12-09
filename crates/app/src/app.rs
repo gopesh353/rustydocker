@@ -1,94 +1,244 @@
-//! eframe application shell: tab strip, resource list, main pane, status bar,
-//! toasts, bulk/custom menus, config editor, confirm modal and help overlay.
-//!
-//! The event pump and the `PanelView` contract are frozen; this module owns the
-//! chrome around them.
+//! Root view + service pumping.
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use docker_core::{Event, Panel, PruneKind, Request, ServiceHandle, StatsPoint};
-use eframe::egui::{self, Key, Modifiers, RichText};
-use ui_kit::theme;
-use ui_kit::widgets::keycap;
+use docker_core::{ContainerAction, Event, LogOptions, Panel, PruneKind, Request, ServiceHandle};
+use gpui::Focusable as _;
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, FocusHandle, Subscription, Task, UniformListScrollHandle, Window, px,
+};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::{InputEvent, InputState};
 
-use crate::Args;
-use crate::config::{Config, EditorOutcome};
+use crate::actions;
+use crate::config::{self, Config};
 use crate::keys;
-use crate::state::{AppState, InspectView, LayersView, ScreenMode, Toast};
-use crate::views::Views;
+use crate::service::{self, send};
+use crate::state::{AppState, Confirm, DetailTab, InspectView, LayersView, Toast};
 
 pub struct RustyDocker {
-    state: AppState,
-    views: Views,
+    pub state: AppState,
     service: ServiceHandle,
-    last_refresh: Instant,
-    frames: u32,
-    screenshot_done: bool,
-    started: Instant,
+    focus: FocusHandle,
+    pub filter: Entity<InputState>,
+    pub logs_search: Entity<InputState>,
+    pub inspect_search: Entity<InputState>,
+    /// Focus handle for the proper in-app terminal.
+    pub terminal_focus: FocusHandle,
+    _filter_sub: Subscription,
+    _logs_sub: Subscription,
+    _inspect_sub: Subscription,
+    /// Per-panel selection index.
+    pub selection: [usize; 5],
+    /// Container whose logs are currently streamed.
+    pub watched: Option<String>,
+    pub logs_scroll: UniformListScrollHandle,
+    // overlays
+    pub show_help: bool,
+    pub show_config: bool,
+    pub show_bulk: bool,
+    pub show_custom: bool,
+    /// In-app container shell, if open.
+    pub terminal: Option<crate::terminal::Terminal>,
+    // config draft (simple fields)
+    pub cfg: ConfigDraft,
+    _tasks: Vec<Task<()>>,
+}
+
+pub struct ConfigDraft {
+    pub refresh_ms: u64,
+    pub show_stopped: bool,
+    pub terminal: String,
 }
 
 impl RustyDocker {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: Args) -> Self {
-        let ctx = cc.egui_ctx.clone();
-        let wake: docker_core::Wake = Arc::new(move || ctx.request_repaint());
-
-        let mut config = match args.config.as_deref() {
-            Some(path) => Config::load_from(Some(path)),
-            None => Config::load_or_default(),
+    pub fn new(args: crate::Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (cfg, _warning) = Config::load_reporting(args.config.as_deref());
+        let cfg = {
+            let mut cfg = cfg;
+            if let Some(ms) = args.refresh_ms {
+                cfg.refresh_ms = ms;
+            }
+            if let Some(sock) = args.socket.clone() {
+                // socket override handled at spawn time
+                let _ = sock;
+            }
+            cfg
         };
-        if let Some(ms) = args.refresh_ms {
-            config.refresh_ms = ms.max(250);
-        }
-        let show_stopped = config.show_stopped;
+        let refresh_ms = cfg.refresh_ms;
+        let socket = args.socket.clone();
 
-        let service = docker_core::spawn(args.socket.clone(), wake);
-        service.send(Request::Refresh(Panel::Containers));
+        let (service, wake_rx) = service::connect_split(socket);
 
-        let mut state = AppState::new(config);
-        state.show_stopped = show_stopped;
+        let state = AppState::new(cfg);
 
-        // Debug hooks so screenshots can pick a panel/overlay deterministically.
-        match std::env::var("RUSTYDOCKER_PANEL").as_deref() {
-            Ok("projects") => state.active = Panel::Projects,
-            Ok("containers") => state.active = Panel::Containers,
-            Ok("images") => state.active = Panel::Images,
-            Ok("volumes") => state.active = Panel::Volumes,
-            Ok("networks") => state.active = Panel::Networks,
-            _ => {}
-        }
-        if state.active != Panel::Containers {
-            service.send(Request::Refresh(state.active));
-        }
-        if let Ok(filter) = std::env::var("RUSTYDOCKER_FILTER") {
-            state.filter = filter;
-        }
-        match std::env::var("RUSTYDOCKER_OPEN").as_deref() {
-            Ok("bulk") => state.bulk_menu = true,
-            Ok("help") => state.show_help = true,
-            Ok("config") => state.show_config = true,
-            Ok("custom") => state.custom_menu = true,
-            _ => {}
-        }
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search by name…"));
+        let logs_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search logs…"));
+        let inspect_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search fields…"));
+        let filter_sub = cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.state.filter = input.read(cx).value().to_string();
+                this.clamp_selection();
+                cx.notify();
+            }
+        });
+        let logs_sub = cx.subscribe(&logs_search, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.state.logs_search = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        let inspect_sub = cx.subscribe(&inspect_search, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.state.inspect_search = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
 
-        Self {
+        let mut this = Self {
+            cfg: ConfigDraft {
+                refresh_ms,
+                show_stopped: state.config.show_stopped,
+                terminal: state.config.terminal.clone().unwrap_or_default(),
+            },
             state,
-            views: Views::default(),
             service,
-            last_refresh: Instant::now(),
-            frames: 0,
-            screenshot_done: false,
-            started: Instant::now(),
+            focus: cx.focus_handle(),
+            filter,
+            logs_search,
+            inspect_search,
+            terminal_focus: cx.focus_handle(),
+            _filter_sub: filter_sub,
+            _logs_sub: logs_sub,
+            _inspect_sub: inspect_sub,
+            selection: [0; 5],
+            watched: None,
+            logs_scroll: UniformListScrollHandle::new(),
+            show_help: false,
+            show_config: false,
+            show_bulk: false,
+            show_custom: false,
+            terminal: None,
+            _tasks: Vec::new(),
+        };
+
+        // restore persisted color scheme (env can override for QA screenshots)
+        let mode = match std::env::var("RUSTYDOCKER_THEME").as_deref() {
+            Ok("light") => ui_kit::theme::Mode::Light,
+            Ok("dark") => ui_kit::theme::Mode::Dark,
+            _ => this.state.mode,
+        };
+        this.state.mode = mode;
+        ui_kit::theme::apply(cx, mode);
+
+        // screenshot/QA seeds (no-op in normal use)
+        if let Ok(panel) = std::env::var("RUSTYDOCKER_PANEL") {
+            this.state.active = panel_for_key(&panel);
+        }
+        if std::env::var_os("RUSTYDOCKER_SELECT").is_some_and(|value| !value.is_empty()) {
+            this.selection = [1; 5];
+        }
+        if std::env::var_os("RUSTYDOCKER_HELP").is_some_and(|value| !value.is_empty()) {
+            this.show_help = true;
+        }
+
+        // initial data
+        this.request_all();
+
+        // event pump
+        let pump = cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_ok() {
+                let result = this.update(cx, |this, cx| {
+                    let batch = service::drain(&this.service, 4096);
+                    this.apply_events(batch, cx);
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+        this._tasks.push(pump);
+
+        // toast expiry + refresh timer
+        let expire = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        this.state.expire_toasts();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        this._tasks.push(expire);
+
+        let refresh = cx.spawn(async move |this, cx| {
+            let mut interval = refresh_ms.max(500);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval))
+                    .await;
+                if this
+                    .update(cx, |this, cx| {
+                        interval = this.state.config.refresh_ms.max(500);
+                        this.request_all();
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        this._tasks.push(refresh);
+
+        this
+    }
+
+    fn request_all(&self) {
+        send(&self.service, Request::Refresh(Panel::Projects));
+        send(&self.service, Request::Refresh(Panel::Containers));
+        send(&self.service, Request::Refresh(Panel::Images));
+        send(&self.service, Request::Refresh(Panel::Volumes));
+        send(&self.service, Request::Refresh(Panel::Networks));
+    }
+
+    fn clamp_selection(&mut self) {
+        let panel = self.state.active;
+        let n = self.filtered_len(panel);
+        let idx = self.selected_index(panel);
+        if idx >= n {
+            self.set_selected(panel, n.saturating_sub(1));
         }
     }
 
-    fn drain_events(&mut self) {
-        while let Some(event) = self.service.try_recv() {
-            self.apply_event(event);
-        }
+    pub fn selected_index(&self, panel: Panel) -> usize {
+        self.selection[panel.index()]
     }
 
-    fn apply_event(&mut self, event: Event) {
+    pub fn set_selected(&mut self, panel: Panel, idx: usize) {
+        self.selection[panel.index()] = idx;
+    }
+
+    pub fn send(&self, req: Request) {
+        send(&self.service, req);
+    }
+
+    pub fn apply_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        for ev in events {
+            self.apply_event(ev, cx);
+        }
+        cx.notify();
+    }
+
+    fn apply_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Connected { engine } => {
                 self.state.engine = Some(engine);
@@ -101,11 +251,34 @@ impl RustyDocker {
             Event::Containers(items) => {
                 self.state.containers = items;
                 self.state.error = None;
+                self.clamp(self_panel_len(&self.state, Panel::Containers));
+                // Screenshot QA seed: open the in-app terminal once a
+                // container is known. No-op in normal use.
+                if self.terminal.is_none()
+                    && !self.state.containers.is_empty()
+                    && std::env::var_os("RUSTYDOCKER_TERMINAL")
+                        .is_some_and(|value| !value.is_empty())
+                {
+                    self.state.active = Panel::Containers;
+                    self.open_terminal(cx);
+                }
             }
-            Event::Images(items) => self.state.images = items,
-            Event::Volumes(items) => self.state.volumes = items,
-            Event::Networks(items) => self.state.networks = items,
-            Event::Projects(items) => self.state.projects = items,
+            Event::Images(items) => {
+                self.state.images = items;
+                self.clamp_panel(Panel::Images);
+            }
+            Event::Volumes(items) => {
+                self.state.volumes = items;
+                self.clamp_panel(Panel::Volumes);
+            }
+            Event::Networks(items) => {
+                self.state.networks = items;
+                self.clamp_panel(Panel::Networks);
+            }
+            Event::Projects(items) => {
+                self.state.projects = items;
+                self.clamp_panel(Panel::Projects);
+            }
             Event::Logs {
                 container,
                 lines,
@@ -115,13 +288,16 @@ impl RustyDocker {
                     self.state.logs.select(&container, true);
                 }
                 self.state.logs.push_batch(lines);
+                if self.state.logs_follow {
+                    self.logs_scroll.scroll_to_bottom();
+                }
             }
             Event::Stats { container, stats } => {
                 if self.state.stats_container.as_deref() == Some(container.as_str())
                     || self.state.stats_container.is_none()
                 {
                     self.state.stats = Some(stats);
-                    self.state.stats_history.push_back(StatsPoint {
+                    self.state.stats_history.push_back(docker_core::StatsPoint {
                         cpu_percent: stats.cpu_percent,
                         mem_bytes: stats.mem_used,
                     });
@@ -142,8 +318,7 @@ impl RustyDocker {
             Event::ActionDone { message } => {
                 self.state.busy = false;
                 self.state.push_toast(Toast::ok(message));
-                self.service.send(Request::Refresh(self.state.active));
-                self.last_refresh = Instant::now();
+                self.send(Request::Refresh(self.state.active));
             }
             Event::ActionFailed { message } => {
                 self.state.busy = false;
@@ -151,623 +326,668 @@ impl RustyDocker {
             }
             Event::Busy(busy) => self.state.busy = busy,
         }
+        let _ = cx;
     }
 
-    /// Global keymap. Text fields win: while one has focus only `esc` (release
-    /// focus) and normal typing are handled.
-    fn shortcuts(&mut self, ctx: &egui::Context, out: &mut Vec<Request>) {
-        if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                ctx.memory_mut(|memory| memory.surrender_focus(focused));
-            }
-            return;
+    fn clamp(&mut self, _n: usize) {}
+    fn clamp_panel(&mut self, panel: Panel) {
+        let n = self.state.panel_len(panel);
+        let idx = self.selected_index(panel);
+        if idx >= n {
+            self.set_selected(panel, n.saturating_sub(1));
         }
+    }
 
-        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+    // ---- actions -----------------------------------------------------------
 
-        for key in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5] {
-            if pressed(key)
-                && let Some(panel) = keys::panel_for_key(key)
-            {
-                self.state.active = panel;
-                self.state.filter.clear();
-                out.push(Request::Refresh(panel));
-            }
-        }
-
-        let shift = ctx.input(|i| i.modifiers.shift);
-        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
-            self.state.active = keys::prev_panel(self.state.active);
+    pub fn focus_panel(&mut self, panel: Panel, cx: &mut Context<Self>, window: &mut Window) {
+        let changed = self.state.active != panel;
+        self.state.active = panel;
+        // A filter typed in one section should not silently hide items in the
+        // next one, especially for someone opening Docker for the first time.
+        if changed && !self.state.filter.is_empty() {
             self.state.filter.clear();
-            out.push(Request::Refresh(self.state.active));
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
-            self.state.active = keys::next_panel(self.state.active);
-            self.state.filter.clear();
-            out.push(Request::Refresh(self.state.active));
+            self.filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
         }
-
-        if pressed(Key::CloseBracket) {
-            self.state.active = keys::next_panel(self.state.active);
-            self.state.filter.clear();
-            out.push(Request::Refresh(self.state.active));
-        }
-        if pressed(Key::OpenBracket) {
-            self.state.active = keys::prev_panel(self.state.active);
-            self.state.filter.clear();
-            out.push(Request::Refresh(self.state.active));
-        }
-
-        if pressed(Key::Questionmark) {
-            self.state.show_help = !self.state.show_help;
-        }
-        if pressed(Key::B) {
-            self.state.bulk_menu = !self.state.bulk_menu;
-            self.state.custom_menu = false;
-        }
-        if pressed(Key::C) {
-            self.state.custom_menu = !self.state.custom_menu;
-            self.state.bulk_menu = false;
-        }
-        if pressed(Key::F2) {
-            self.state.show_config = !self.state.show_config;
-        }
-        if pressed(Key::Slash) {
-            self.state.focus_filter = true;
-        }
-
-        let plus = pressed(Key::Plus) || (shift && pressed(Key::Equals));
-        let minus = pressed(Key::Minus);
-        if plus {
-            self.state.screen_mode = self.state.screen_mode.next();
-        }
-        if minus {
-            self.state.screen_mode = self.state.screen_mode.prev();
-        }
-
-        if pressed(Key::Escape) {
-            let overlay_open = self.state.show_help
-                || self.state.show_config
-                || self.state.bulk_menu
-                || self.state.custom_menu;
-            if overlay_open {
-                self.state.show_help = false;
-                self.state.show_config = false;
-                self.state.bulk_menu = false;
-                self.state.custom_menu = false;
-            } else if !self.state.filter.is_empty() {
-                self.state.filter.clear();
-            } else {
-                self.views.clear_selection(self.state.active);
-            }
-        }
-
-        if pressed(Key::Q) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-    }
-
-    fn tab_strip(&mut self, ui: &mut egui::Ui, out: &mut Vec<Request>) {
-        egui::Panel::top("tab-strip").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("⬡ RustyDocker")
-                        .color(theme::ACCENT)
-                        .strong()
-                        .size(14.0),
-                );
-                ui.add_space(12.0);
-                for panel in Panel::ALL {
-                    let selected = self.state.active == panel;
-                    let icon = match panel {
-                        Panel::Projects => "📦",
-                        Panel::Containers => "▶",
-                        Panel::Images => "💿",
-                        Panel::Volumes => "💾",
-                        Panel::Networks => "🔗",
-                    };
-                    let label = format!("{icon}  {}", panel.title());
-                    let response = ui.selectable_label(selected, RichText::new(&label).size(13.0));
-                    if response.clicked() {
-                        self.state.active = panel;
-                        self.state.filter.clear();
-                        out.push(Request::Refresh(panel));
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    // Status indicator
-                    let (text, color) = if self.state.error.is_some() {
-                        ("⬤ Error", theme::RED)
-                    } else if self.state.busy {
-                        ("◐ Working", theme::YELLOW)
-                    } else if self.state.engine.is_some() {
-                        ("⬤ Connected", theme::GREEN)
-                    } else {
-                        ("◐ Connecting", theme::YELLOW)
-                    };
-                    ui.label(RichText::new(text).color(color).size(12.0));
-                    if let Some(engine) = &self.state.engine {
-                        ui.label(
-                            RichText::new(format!("Docker {engine}"))
-                                .size(12.0)
-                                .color(theme::MUTED),
-                        );
-                    }
-                });
-            });
-            ui.add_space(2.0);
-        });
-    }
-
-    fn toast_stack(&mut self, ui: &mut egui::Ui) {
-        if self.state.toasts.is_empty() {
-            return;
-        }
-        egui::Panel::bottom("toast-stack").show(ui, |ui| {
-            for toast in self.state.toasts.iter().rev().take(3) {
-                let (mark, color) = if toast.error {
-                    ("✕", theme::RED)
-                } else {
-                    ("✓", theme::GREEN)
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(mark).small().color(color));
-                    ui.label(RichText::new(&toast.text).small().color(color));
-                });
-            }
-        });
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        let active = self.state.active;
-        egui::Panel::bottom("status-bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Reserve room for the fixed right-hand chips so a long panel
-                // hint can never bleed into them.
-                let budget = ((ui.available_width() - 360.0) / 6.6).max(10.0) as usize;
-                ui.label(
-                    RichText::new(crate::views::truncate(self.views.hint(active), budget))
-                        .small()
-                        .color(theme::MUTED),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    if ui.small_button("? help").clicked() {
-                        self.state.show_help = !self.state.show_help;
-                    }
-                    ui.separator();
-                    if ui.small_button("config").clicked() {
-                        self.state.show_config = !self.state.show_config;
-                    }
-                    ui.separator();
-                    ui.label(
-                        RichText::new(self.state.screen_mode.label())
-                            .small()
-                            .color(theme::ACCENT),
-                    );
-                    ui.separator();
-                    if ui.small_button("bulk").clicked() {
-                        self.state.bulk_menu = !self.state.bulk_menu;
-                        self.state.custom_menu = false;
-                    }
-                    ui.separator();
-                    if ui.small_button("cmds").clicked() {
-                        self.state.custom_menu = !self.state.custom_menu;
-                        self.state.bulk_menu = false;
-                    }
-                });
-            });
-        });
-    }
-
-    fn confirm_modal(&mut self, ctx: &egui::Context, out: &mut Vec<Request>) {
-        let Some(confirm) = self.state.confirm.take() else {
-            return;
-        };
-        let mut answer: Option<bool> = None;
-
-        let response = egui::Modal::new(egui::Id::unique("confirm-modal")).show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            ui.heading(&confirm.title);
-            ui.add_space(6.0);
-            ui.label(RichText::new(&confirm.body).color(theme::TEXT));
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(egui::Button::new(
-                        RichText::new(&confirm.confirm_label).color(theme::RED),
-                    ))
-                    .clicked()
-                {
-                    answer = Some(true);
-                }
-                if ui.button("cancel").clicked() {
-                    answer = Some(false);
-                }
-                ui.label(RichText::new("y / esc").small().color(theme::MUTED));
-            });
-        });
-
-        if ctx.input(|i| i.key_pressed(Key::Y)) {
-            answer = Some(true);
-        }
-        if response.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
-            answer = Some(false);
-        }
-
-        match answer {
-            Some(true) => out.push(confirm.request),
-            Some(false) => {}
-            None => self.state.confirm = Some(confirm),
-        }
-    }
-
-    fn help_window(&mut self, ctx: &egui::Context) {
-        if !self.state.show_help {
-            return;
-        }
-        let mut open = true;
-        egui::Window::new("keybindings")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(520.0)
-                    .show(ui, |ui| {
-                        for (group, bindings) in keys::help_groups(self.state.active) {
-                            ui.label(
-                                RichText::new(group.to_ascii_uppercase())
-                                    .small()
-                                    .color(theme::ACCENT),
-                            );
-                            ui.add_space(4.0);
-                            for binding in bindings {
-                                ui.horizontal(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(132.0, 20.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            keycap(ui, binding.keys);
-                                        },
-                                    );
-                                    ui.label(
-                                        RichText::new(binding.label).small().color(theme::MUTED),
-                                    );
-                                });
-                            }
-                            ui.add_space(10.0);
-                        }
-                    });
-            });
-        self.state.show_help = open;
-    }
-
-    fn bulk_window(&mut self, ctx: &egui::Context) {
-        if !self.state.bulk_menu {
-            return;
-        }
-        let mut open = true;
-        let mut chosen: Option<PruneKind> = None;
-        let mut refresh = false;
-
-        egui::Window::new("bulk commands")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("destructive actions ask for confirmation")
-                        .small()
-                        .color(theme::MUTED),
-                );
-                ui.add_space(6.0);
-                for (label, kind) in [
-                    ("prune stopped containers", PruneKind::Containers),
-                    ("prune dangling images", PruneKind::Images),
-                    ("prune unused volumes", PruneKind::Volumes),
-                    ("prune unused networks", PruneKind::Networks),
-                    ("prune everything unused", PruneKind::All),
-                ] {
-                    if ui.button(label).clicked() {
-                        chosen = Some(kind);
-                    }
-                }
-                ui.separator();
-                if ui.button("refresh the current panel").clicked() {
-                    refresh = true;
-                }
-            });
-
-        if let Some(kind) = chosen {
-            let body = match kind {
-                PruneKind::Containers => "Remove every stopped container?",
-                PruneKind::Images => "Remove every dangling image?",
-                PruneKind::Volumes => "Remove every unused volume?",
-                PruneKind::Networks => "Remove every unused network?",
-                PruneKind::All => {
-                    "Prune stopped containers, dangling images, unused volumes and unused networks?"
-                }
-            };
-            self.state.confirm = Some(crate::state::Confirm {
-                title: format!("Prune {}", prune_name(kind)),
-                body: body.to_owned(),
-                confirm_label: "prune".to_owned(),
-                request: Request::Prune(kind),
-            });
-            self.state.bulk_menu = false;
-        }
-        if refresh {
-            self.service.send(Request::Refresh(self.state.active));
-            self.last_refresh = Instant::now();
-            self.state.bulk_menu = false;
-        }
-        self.state.bulk_menu = open;
-    }
-
-    fn custom_window(&mut self, ctx: &egui::Context, out: &mut Vec<Request>) {
-        if !self.state.custom_menu {
-            return;
-        }
-        let panel_key = match self.state.active {
-            Panel::Containers => "containers",
-            Panel::Images => "images",
-            Panel::Volumes => "volumes",
-            Panel::Networks => "networks",
-            Panel::Projects => "projects",
-        };
-        let commands: Vec<(String, String)> = self
-            .state
-            .config
-            .commands_for_panel(panel_key)
-            .filter(|command| command.validate().is_ok())
-            .map(|command| (command.name.clone(), command.command.clone()))
-            .collect();
-        let container = self.views.selected_container_id();
-        let mut run: Option<String> = None;
-        let mut open = true;
-        let mut open_config = false;
-
-        egui::Window::new("custom commands")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                if commands.is_empty() {
-                    ui.label(
-                        RichText::new("no commands for this panel")
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                    ui.label(
-                        RichText::new("add them in the config editor (F2)")
-                            .small()
-                            .color(theme::MUTED),
-                    );
-                    if ui.button("open config").clicked() {
-                        open_config = true;
-                    }
-                    return;
-                }
-                for (name, command) in &commands {
-                    if ui
-                        .button(name)
-                        .on_hover_text(format!("docker exec … sh -lc {command}"))
-                        .clicked()
+        self.clamp_selection();
+        self.send(Request::Refresh(panel));
+        if panel == Panel::Containers {
+            // re-arm detail streams for the active tab
+            match self.state.detail_tab {
+                DetailTab::Logs => {
+                    if let Some(id) = self.selected_container_id()
+                        && self.watched.as_deref() != Some(id.as_str())
                     {
-                        run = Some(command.clone());
+                        self.watched = Some(id.clone());
+                        self.send(Request::WatchLogs {
+                            container: id,
+                            opts: LogOptions::default(),
+                        });
                     }
                 }
-                if container.is_none() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("select a container to run these")
-                            .small()
-                            .color(theme::YELLOW),
-                    );
-                }
-            });
+                DetailTab::Stats => self.watch_stats_selected(),
+                DetailTab::Inspect => self.request_inspect_selected(),
+                // In-app terminal manages its own child process.
+                DetailTab::Terminal => {}
+            }
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
 
-        if let Some(command) = run {
-            match container {
-                Some(container) => out.push(Request::RunCustom { container, command }),
+    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let panel = self.state.active;
+        let n = self.filtered_len(panel);
+        if n == 0 {
+            return;
+        }
+        let cur = self.selected_index(panel) as isize;
+        let next = (cur + delta).clamp(0, n as isize - 1);
+        self.set_selected(panel, next as usize);
+        self.on_selection_changed(cx);
+        cx.notify();
+    }
+
+    pub fn jump_selection(&mut self, to_bottom: bool, cx: &mut Context<Self>) {
+        let panel = self.state.active;
+        let n = self.filtered_len(panel);
+        self.set_selected(panel, if to_bottom { n.saturating_sub(1) } else { 0 });
+        self.on_selection_changed(cx);
+        cx.notify();
+    }
+
+    pub fn filtered_len(&self, panel: Panel) -> usize {
+        crate::views::filtered_len(self, panel)
+    }
+
+    pub fn on_selection_changed(&mut self, cx: &mut Context<Self>) {
+        // re-arm log streaming when selection moves while on the logs tab
+        if self.state.active == Panel::Containers
+            && self.state.detail_tab == DetailTab::Logs
+            && let Some(id) = self.selected_container_id()
+            && self.watched.as_deref() != Some(id.as_str())
+        {
+            self.watched = Some(id.clone());
+            self.send(Request::WatchLogs {
+                container: id,
+                opts: LogOptions::default(),
+            });
+        } else if self.state.active == Panel::Containers
+            && self.state.detail_tab == DetailTab::Stats
+        {
+            self.watch_stats_selected();
+        } else if self.state.active == Panel::Containers
+            && self.state.detail_tab == DetailTab::Inspect
+        {
+            self.request_inspect_selected();
+        }
+        let _ = cx;
+    }
+
+    pub fn set_tab(&mut self, tab: DetailTab, cx: &mut Context<Self>) {
+        self.state.detail_tab = tab;
+        if tab == DetailTab::Logs {
+            if let Some(id) = self.selected_container_id()
+                && self.watched.as_deref() != Some(id.as_str())
+            {
+                self.watched = Some(id.clone());
+                self.send(Request::WatchLogs {
+                    container: id,
+                    opts: LogOptions::default(),
+                });
+            }
+        } else if tab == DetailTab::Inspect {
+            self.request_inspect_selected();
+        } else if tab == DetailTab::Stats {
+            self.watch_stats_selected();
+        }
+        cx.notify();
+    }
+
+    pub fn selected_container_id(&self) -> Option<String> {
+        let ids = crate::views::filtered_container_ids(self);
+        ids.get(self.selected_index(Panel::Containers)).cloned()
+    }
+
+    fn watch_stats_selected(&mut self) {
+        if let Some(id) = self.selected_container_id() {
+            self.state.stats_container = Some(id.clone());
+            self.send(Request::WatchStats { container: id });
+        }
+    }
+
+    fn request_inspect_selected(&mut self) {
+        let target = crate::views::inspect_target_for_selection(self);
+        if let Some(target) = target {
+            self.send(Request::Inspect(target));
+        }
+    }
+
+    // container actions (also used by the visible mouse toolbars)
+    pub fn container_action(&mut self, action: ContainerAction, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_container_id() {
+            self.state.busy = true;
+            self.send(Request::ContainerAction { id, action });
+            cx.notify();
+        }
+    }
+
+    pub fn start_stop_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_container_id() {
+            let running = self
+                .state
+                .selected_container(&id)
+                .map(|c| c.state.is_running())
+                .unwrap_or(false);
+            self.container_action(
+                if running {
+                    ContainerAction::Stop
+                } else {
+                    ContainerAction::Start
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn restart_selected(&mut self, cx: &mut Context<Self>) {
+        self.container_action(ContainerAction::Restart, cx);
+    }
+
+    pub fn pause_unpause_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_container_id() {
+            let paused = self
+                .state
+                .selected_container(&id)
+                .map(|c| matches!(c.state, docker_core::ContainerState::Paused))
+                .unwrap_or(false);
+            self.container_action(
+                if paused {
+                    ContainerAction::Unpause
+                } else {
+                    ContainerAction::Pause
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn cycle_screen_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.screen_mode = self.state.screen_mode.next();
+        cx.notify();
+    }
+
+    pub fn open_browser(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_container_id()
+            && let Some(c) = self.state.selected_container(&id)
+        {
+            match c.first_http_url() {
+                Some(url) => {
+                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                    self.state.push_toast(Toast::ok(format!("opening {url}")));
+                }
                 None => self
                     .state
-                    .push_toast(Toast::error("select a container first")),
+                    .push_toast(Toast::error("no published HTTP port")),
             }
-            self.state.custom_menu = false;
+            cx.notify();
         }
-        if open_config {
-            self.state.show_config = true;
-            self.state.custom_menu = false;
-        }
-        self.state.custom_menu = open;
     }
 
-    fn config_window(&mut self, ctx: &egui::Context) {
-        if !self.state.show_config {
-            return;
-        }
-        let mut open = true;
-        let mut outcome = EditorOutcome::default();
-        let state = &mut self.state;
-
-        egui::Window::new("config")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(660.0)
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(Config::path().display().to_string())
-                        .small()
-                        .color(theme::MUTED),
-                );
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(480.0)
-                    .show(ui, |ui| {
-                        outcome = Config::editor_ui_outcome(ui, &mut state.config);
-                    });
-            });
-
-        if let Some(error) = &outcome.save_error {
-            state.push_toast(Toast::error(error.clone()));
-        }
-        if outcome.saved {
-            state.push_toast(Toast::ok("config saved"));
-        }
-        if outcome.reloaded {
-            state.show_stopped = state.config.show_stopped;
-            match &outcome.reload_warning {
-                Some(warning) => state.push_toast(Toast::error(warning.clone())),
-                None => state.push_toast(Toast::ok("config reloaded")),
-            }
-        }
-        if outcome.changed {
-            state.show_stopped = state.config.show_stopped;
-        }
-        state.show_config = open;
+    pub fn exec_shell(&mut self, cx: &mut Context<Self>) {
+        self.open_terminal(cx);
     }
 
-    /// Deterministic screenshots for QA: set `RUSTYDOCKER_SCREENSHOT=<path.png>`
-    /// and the app waits for live data (`RUSTYDOCKER_SHOT_WAIT_MS`, default 0),
-    /// renders a few frames, saves the framebuffer and exits.
-    fn screenshot_tick(&mut self, ctx: &egui::Context) {
-        if self.screenshot_done {
-            return;
-        }
-        let Some(path) = std::env::var_os("RUSTYDOCKER_SCREENSHOT") else {
-            return;
-        };
-        let wait = std::env::var("RUSTYDOCKER_SHOT_WAIT_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(600);
-        if self.started.elapsed() < Duration::from_millis(wait) {
-            ctx.request_repaint_after(Duration::from_millis(50));
-            return;
-        }
-        self.frames += 1;
-        if self.frames < 4 {
-            ctx.request_repaint();
-            return;
-        }
-        self.screenshot_done = true;
-        ctx.request_screenshot(move |image| {
-            let width = image.width() as u32;
-            let height = image.height() as u32;
-            match image::save_buffer(
-                &path,
-                image.as_raw(),
-                width,
-                height,
-                image::ColorType::Rgba8,
+    /// Open a proper in-app shell for the selected container.
+    ///
+    /// Spawns `docker exec -it <container> sh` in a pseudo-terminal, emulates
+    /// VT100/xterm, and renders inside the app. No external terminal popup.
+    pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_container_id() {
+            if let Some(existing) = self.terminal.as_mut() {
+                existing.kill();
+            }
+            match crate::terminal::Terminal::spawn(
+                &id,
+                crate::terminal::DEFAULT_ROWS,
+                crate::terminal::DEFAULT_COLS,
             ) {
-                Ok(()) => {
-                    println!(
-                        "screenshot saved to {}",
-                        std::path::Path::new(&path).display()
-                    );
-                    std::process::exit(0);
+                Ok((term, rx)) => {
+                    self.terminal = Some(term);
+                    self.state.detail_tab = DetailTab::Terminal;
+                    let task = cx.spawn(async move |this, cx| {
+                        while let Ok(bytes) = rx.recv().await {
+                            let _ = this.update(cx, |app, cx| {
+                                if let Some(t) = app.terminal.as_mut() {
+                                    t.advance(&bytes);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(t) = app.terminal.as_mut() {
+                                t.ended = true;
+                            }
+                            cx.notify();
+                        });
+                    });
+                    self._tasks.push(task);
                 }
-                Err(err) => {
-                    eprintln!("screenshot failed: {err}");
-                    std::process::exit(1);
-                }
+                Err(e) => self
+                    .state
+                    .push_toast(Toast::error(format!("cannot open a terminal: {e}"))),
             }
-        });
-    }
-
-    fn tick(&mut self, ctx: &egui::Context) {
-        let focused = ctx.input(|i| i.focused);
-        let interval = if focused {
-            self.state.config.refresh_ms.max(500)
-        } else {
-            10_000
-        };
-
-        if self.last_refresh.elapsed() >= Duration::from_millis(interval) {
-            self.service.send(Request::Refresh(self.state.active));
-            self.last_refresh = Instant::now();
+            cx.notify();
         }
-
-        self.state.expire_toasts();
-        ctx.request_repaint_after(Duration::from_millis(interval));
     }
-}
 
-fn prune_name(kind: PruneKind) -> &'static str {
-    match kind {
-        PruneKind::Containers => "containers",
-        PruneKind::Images => "images",
-        PruneKind::Volumes => "volumes",
-        PruneKind::Networks => "networks",
-        PruneKind::All => "everything unused",
-    }
-}
-
-impl eframe::App for RustyDocker {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.drain_events();
-
-        let ctx = ui.ctx().clone();
-        let mut out: Vec<Request> = Vec::new();
-        self.shortcuts(&ctx, &mut out);
-
-        let active = self.state.active;
-
-        self.tab_strip(ui, &mut out);
-        self.status_bar(ui);
-        self.toast_stack(ui);
-
-        {
-            let Self { state, views, .. } = self;
-
-            match state.screen_mode {
-                ScreenMode::Full => {}
-                ScreenMode::Half => {
-                    egui::Panel::left("resource-list")
-                        .resizable(false)
-                        .exact_size(240.0)
-                        .show(ui, |ui| {
-                            views.active_mut(active).draw_list(ui, state, &mut out);
-                        });
+    /// Forward a keystroke to the in-app terminal's PTY.
+    pub fn terminal_key(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        if let Some(term) = self.terminal.as_mut() {
+            let m = &event.keystroke.modifiers;
+            let key = event.keystroke.key.as_str();
+            // paste into the shell (Ctrl+Shift+V or Shift+Insert)
+            let paste = (m.control && m.shift && key == "v") || (m.shift && key == "insert");
+            if paste {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = clipboard_text(&item)
+                {
+                    term.paste(&text);
                 }
-                ScreenMode::Normal => {
-                    egui::Panel::left("resource-list")
-                        .resizable(true)
-                        .default_size(340.0)
-                        .size_range(200.0..=560.0)
-                        .show(ui, |ui| {
-                            views.active_mut(active).draw_list(ui, state, &mut out);
-                        });
-                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
+            let app_cursor = term.app_cursor();
+            let bytes = crate::terminal::key_to_bytes(&event.keystroke, app_cursor);
+            if !bytes.is_empty() {
+                term.write_key(&bytes);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
 
-            egui::CentralPanel::default().show(ui, |ui| {
-                views.active_mut(active).draw_main(ui, state, &mut out);
+    /// Scroll the terminal scrollback. Positive `lines` scrolls up.
+    pub fn terminal_scroll(&mut self, lines: i32, cx: &mut Context<Self>) {
+        if let Some(term) = self.terminal.as_mut() {
+            term.scroll(lines);
+            cx.notify();
+        }
+    }
+
+    pub fn request_delete(&mut self, cx: &mut Context<Self>) {
+        if let Some(req) = crate::views::delete_request_for_selection(self) {
+            let (title, body) = crate::views::delete_prompt_for_selection(self);
+            let confirm_label = if self.state.active == Panel::Projects {
+                "Stop"
+            } else {
+                "Remove"
+            };
+            self.state.confirm = Some(Confirm {
+                title,
+                body,
+                confirm_label: confirm_label.into(),
+                request: req,
             });
-
-            views.active_mut(active).handle_keys(ui, state, &mut out);
+            cx.notify();
         }
+    }
 
-        self.confirm_modal(&ctx, &mut out);
-        self.help_window(&ctx);
-        self.bulk_window(&ctx);
-        self.custom_window(&ctx, &mut out);
-        self.config_window(&ctx);
-
-        for request in out {
-            self.service.send(request);
+    pub fn confirm_accept(&mut self, cx: &mut Context<Self>) {
+        if let Some(confirm) = self.state.confirm.take() {
+            self.state.busy = true;
+            self.send(confirm.request);
+            cx.notify();
         }
+    }
 
-        self.tick(&ctx);
-        self.screenshot_tick(&ctx);
+    pub fn confirm_cancel(&mut self, cx: &mut Context<Self>) {
+        self.state.confirm = None;
+        cx.notify();
+    }
+
+    pub fn toggle_theme(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        let next = ui_kit::theme::toggle(cx, self.state.mode);
+        self.state.mode = next;
+        self.state.config.theme = if next.is_dark() {
+            config::ThemeChoice::Dark
+        } else {
+            config::ThemeChoice::Light
+        };
+        let _ = self.state.config.save();
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.request_all();
+        cx.notify();
+    }
+
+    pub fn save_config(&mut self, cx: &mut Context<Self>) {
+        self.state.config.refresh_ms = self.cfg.refresh_ms;
+        self.state.config.show_stopped = self.cfg.show_stopped;
+        self.state.config.terminal = if self.cfg.terminal.trim().is_empty() {
+            None
+        } else {
+            Some(self.cfg.terminal.clone())
+        };
+        self.state.show_stopped = self.cfg.show_stopped;
+        match self.state.config.save() {
+            Ok(()) => {
+                self.state.push_toast(Toast::ok("config saved"));
+                self.show_config = false;
+            }
+            Err(e) => self
+                .state
+                .push_toast(Toast::error(format!("save failed: {e}"))),
+        }
+        cx.notify();
+    }
+
+    pub fn run_custom(&mut self, _name: String, command: String, cx: &mut Context<Self>) {
+        if let Some(container) = self.selected_container_id() {
+            self.send(Request::RunCustom { container, command });
+            self.show_custom = false;
+            cx.notify();
+        }
+    }
+
+    pub fn prune(&mut self, kind: PruneKind, cx: &mut Context<Self>) {
+        let (title, body) = match kind {
+            PruneKind::Containers => (
+                "Clean up stopped containers",
+                "Remove every stopped container? This cannot be undone.",
+            ),
+            PruneKind::Images => (
+                "Clean up unused images",
+                "Remove every image that no container uses? This cannot be undone.",
+            ),
+            PruneKind::Volumes => (
+                "Clean up unused volumes",
+                "Remove every volume that no container uses? Any data stored in them will be lost.",
+            ),
+            PruneKind::Networks => (
+                "Clean up unused networks",
+                "Remove every network that no container uses? This cannot be undone.",
+            ),
+            PruneKind::All => (
+                "Clean up everything unused",
+                "Remove all stopped containers, unused images, volumes and networks? This cannot be undone.",
+            ),
+        };
+        self.state.confirm = Some(Confirm {
+            title: title.into(),
+            body: body.into(),
+            confirm_label: "Clean up".into(),
+            request: Request::Prune(kind),
+        });
+        self.show_bulk = false;
+        cx.notify();
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        if self.show_help
+            || self.show_config
+            || self.show_bulk
+            || self.show_custom
+            || self.state.confirm.is_some()
+        {
+            self.show_help = false;
+            self.show_config = false;
+            self.show_bulk = false;
+            self.show_custom = false;
+            self.state.confirm = None;
+        } else if !self.state.filter.is_empty() {
+            self.state.filter.clear();
+            self.filter
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else if !self.state.logs_search.is_empty() {
+            self.state.logs_search.clear();
+            self.logs_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        } else {
+            // clear list selection
+            let panel = self.state.active;
+            self.set_selected(panel, 0);
+        }
+        cx.notify();
+    }
+
+    // ---- rendering ---------------------------------------------------------
+
+    pub fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.state.active {
+            Panel::Projects => crate::views::projects::render(self, cx).into_any_element(),
+            Panel::Containers => crate::views::containers::render(self, cx).into_any_element(),
+            Panel::Images => crate::views::images::render(self, cx).into_any_element(),
+            Panel::Volumes => crate::views::volumes::render(self, cx).into_any_element(),
+            Panel::Networks => crate::views::networks::render(self, cx).into_any_element(),
+        }
+    }
+}
+
+fn clipboard_text(item: &gpui::ClipboardItem) -> Option<String> {
+    item.entries.iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(string) => Some(string.text.clone()),
+        _ => None,
+    })
+}
+
+fn self_panel_len(state: &AppState, panel: Panel) -> usize {
+    state.panel_len(panel)
+}
+
+impl Render for RustyDocker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let focus = self.focus.clone();
+        let _ = &window;
+        gpui::div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.background)
+            .text_color(t.foreground)
+            .font_family(t.font_family.clone())
+            .text_size(px(ui_kit::theme::SIZE_BASE))
+            .track_focus(&focus)
+            // Navigation and actions are pointer-first; the action handlers
+            // below remain available for future accelerators but nothing in
+            // the interface requires a keyboard shortcut.
+            // navigation
+            .on_action(cx.listener(|this, _: &actions::NextPanel, window, cx| {
+                let p = keys::next_panel(this.state.active);
+                this.focus_panel(p, cx, window);
+            }))
+            .on_action(cx.listener(|this, _: &actions::PrevPanel, window, cx| {
+                let p = keys::prev_panel(this.state.active);
+                this.focus_panel(p, cx, window);
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusPanel1, window, cx| {
+                this.focus_panel(Panel::Projects, cx, window)
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusPanel2, window, cx| {
+                this.focus_panel(Panel::Containers, cx, window)
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusPanel3, window, cx| {
+                this.focus_panel(Panel::Images, cx, window)
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusPanel4, window, cx| {
+                this.focus_panel(Panel::Volumes, cx, window)
+            }))
+            .on_action(cx.listener(|this, _: &actions::FocusPanel5, window, cx| {
+                this.focus_panel(Panel::Networks, cx, window)
+            }))
+            // lists
+            .on_action(cx.listener(|this, _: &actions::MoveDown, _, cx| this.move_selection(1, cx)))
+            .on_action(cx.listener(|this, _: &actions::MoveUp, _, cx| this.move_selection(-1, cx)))
+            .on_action(
+                cx.listener(|this, _: &actions::JumpTop, _, cx| this.jump_selection(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::JumpBottom, _, cx| this.jump_selection(true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::ClearSelection, window, cx| {
+                    this.clear_selection(cx, window)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &actions::FocusFilter, window, cx| {
+                let handle = this.filter.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }))
+            // detail tabs
+            .on_action(
+                cx.listener(|this, _: &actions::TabLogs, _, cx| this.set_tab(DetailTab::Logs, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::TabStats, _, cx| {
+                    this.set_tab(DetailTab::Stats, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &actions::TabInspect, _, cx| {
+                this.set_tab(DetailTab::Inspect, cx)
+            }))
+            // containers
+            .on_action(cx.listener(|this, _: &actions::StartStop, _, cx| {
+                if let Some(id) = this.selected_container_id() {
+                    let running = this
+                        .state
+                        .selected_container(&id)
+                        .map(|c| c.state.is_running())
+                        .unwrap_or(false);
+                    this.container_action(
+                        if running {
+                            ContainerAction::Stop
+                        } else {
+                            ContainerAction::Start
+                        },
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::Restart, _, cx| {
+                this.container_action(ContainerAction::Restart, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::PauseUnpause, _, cx| {
+                if let Some(id) = this.selected_container_id() {
+                    let paused = this
+                        .state
+                        .selected_container(&id)
+                        .map(|c| matches!(c.state, docker_core::ContainerState::Paused))
+                        .unwrap_or(false);
+                    this.container_action(
+                        if paused {
+                            ContainerAction::Unpause
+                        } else {
+                            ContainerAction::Pause
+                        },
+                        cx,
+                    );
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::Delete, _, cx| this.request_delete(cx)))
+            .on_action(cx.listener(|this, _: &actions::ExecShell, _, cx| this.exec_shell(cx)))
+            .on_action(cx.listener(|this, _: &actions::OpenBrowser, _, cx| this.open_browser(cx)))
+            .on_action(
+                cx.listener(|this, _: &actions::Attach, _, cx| this.set_tab(DetailTab::Logs, cx)),
+            )
+            // projects
+            .on_action(cx.listener(|this, _: &actions::ComposeUp, _, cx| {
+                crate::views::projects::compose(this, docker_core::ComposeAction::UpProject, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ComposeDown, _, cx| {
+                crate::views::projects::compose(this, docker_core::ComposeAction::DownProject, cx)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ComposeRestart, _, cx| {
+                crate::views::projects::compose(
+                    this,
+                    docker_core::ComposeAction::RestartProject,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &actions::ComposeLogs, window, cx| {
+                crate::views::projects::open_project_logs(this, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::Inspect, _, cx| {
+                    this.set_tab(DetailTab::Inspect, cx)
+                }),
+            )
+            // prune
+            .on_action(cx.listener(|this, _: &actions::PrunePanel, _, cx| this.toggle_bulk(cx)))
+            .on_action(cx.listener(|this, _: &actions::ToggleBulk, _, cx| this.toggle_bulk(cx)))
+            // global overlays
+            .on_action(cx.listener(|this, _: &actions::ToggleHelp, _, cx| {
+                this.show_help = !this.show_help;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenConfig, _, cx| {
+                this.open_config(cx);
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleCustom, _, cx| {
+                this.show_custom = !this.show_custom;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ToggleTheme, window, cx| {
+                this.toggle_theme(cx, window)
+            }))
+            .on_action(cx.listener(|this, _: &actions::ScreenModeNext, _, cx| {
+                this.state.screen_mode = this.state.screen_mode.next();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::ScreenModePrev, _, cx| {
+                this.state.screen_mode = this.state.screen_mode.prev();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &actions::RefreshAll, _, cx| this.refresh_all(cx)))
+            .on_action(cx.listener(|_this, _: &actions::Quit, _, cx| cx.quit()))
+            // chrome + body + overlays
+            .child(crate::views::chrome::title_bar(self, cx))
+            .child(
+                ui_kit::widgets::h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(crate::views::chrome::rail(self, cx))
+                    .child(self.render_panel(cx)),
+            )
+            .child(crate::views::chrome::status_bar(self, cx))
+            .child(crate::views::overlays::render(self, cx))
+            .child(crate::views::chrome::toasts(self, cx))
+    }
+}
+
+impl RustyDocker {
+    pub fn toggle_bulk(&mut self, cx: &mut Context<Self>) {
+        self.show_bulk = !self.show_bulk;
+        cx.notify();
+    }
+    pub fn open_config(&mut self, cx: &mut Context<Self>) {
+        self.cfg.refresh_ms = self.state.config.refresh_ms;
+        self.cfg.show_stopped = self.state.config.show_stopped;
+        self.cfg.terminal = self.state.config.terminal.clone().unwrap_or_default();
+        self.show_config = true;
+        cx.notify();
+    }
+}
+
+// keep Context import used
+#[allow(unused)]
+fn _assert_app(_: &mut App) {}
+
+pub fn _refresh(_: Duration) {}
+
+fn panel_for_key(name: &str) -> Panel {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "projects" | "1" => Panel::Projects,
+        "images" | "3" => Panel::Images,
+        "volumes" | "4" => Panel::Volumes,
+        "networks" | "5" => Panel::Networks,
+        _ => Panel::Containers,
     }
 }

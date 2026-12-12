@@ -1,66 +1,48 @@
 # Using RustyDocker
 
-RustyDocker is **mouse-first**. Every action is a visible, labelled button; there
-are no keyboard shortcuts to learn. Text boxes (search, settings) still accept
-typing, of course.
-
----
-
-## The layout
-
-| Area | What it does |
-| :--- | :--- |
-| **Left rail** | Switches between Projects, Containers, Images, Volumes and Networks. The number shows how many items are in each section. |
-| **Title bar** | Theme toggle, Settings, and Help. |
-| **Panel header** | The section title, a one-line explanation, a search box, and a Refresh button. |
-| **Action row** | Buttons that act on the selected item, with plain-language labels. |
-| **Details** | Logs, Stats and Inspect tabs for the selected container. |
-| **Status bar** | What to do next, a colour legend, layout, refresh speed, and connection state. |
-
----
+Use the sidebar to switch between Projects, Containers, Images, Volumes, and
+Networks. Search within a section or click **Refresh** to reload it. The
+connection status appears in the sidebar and status bar.
 
 ## Containers
 
-1. Click a container in the list.
-2. Use the buttons above its details:
-   - **Start** / **Stop** — run or stop the container.
-   - **Restart** — stop and start it again.
-   - **Pause** / **Resume** — freeze it without stopping it.
-   - **Open terminal** — open a lightweight shell inside the running container, in a Terminal tab in the app. Type a command and press Enter (or click Run); scrollback appears in place. No external terminal window.
-   - **Run command…** — run one of your saved commands inside it.
-   - **Open in browser** — open its first published HTTP port.
-   - **Remove** — delete it (asks for confirmation).
-3. Use the **Logs**, **Stats**, **Inspect** and **Terminal** tabs to look inside.
+- If the list is empty, click **Run example** to start a small website. Click
+  **Open in browser** once it starts. Use **Stop** when you’re done.
+- Select a container to see **Logs**, **Stats**, **Inspect**, and **Terminal**.
+  Use **Start**, **Stop**, and **Restart** to manage it. Published port mappings
+  appear above the tabs.
+- Click **Open terminal** to start a shell inside a running container. The
+  container needs `sh`. Click the terminal area and type into the shell.
+- Open **More** for **Pause**, **Saved commands**, and container removal.
+  Use **Resume** to resume a paused container. Stop a running container before
+  removing it.
 
-## Compose projects
+## Projects
 
-1. Click a project.
-2. Use **Start**, **Stop** or **Restart** to act on all of its services.
-3. **View logs** switches to the Containers section and streams the first
-   service's logs.
+Use **Add project folder…** to select a local folder. If the folder picker is
+unavailable, enter the full path. RustyDocker saves the project for the next
+launch. Click **Forget folder** to remove the saved entry.
 
-## Images, volumes and networks
+- **Compose projects** use the Compose file when the folder also contains a
+  Dockerfile. Use **Start**, **Stop**, and **Restart** to control the services.
+  **Remove project containers…** is a separate action.
+- **Dockerfile projects** offer **Build & run…**. You can set TCP port
+  mappings, environment variables, and host mounts before building. Published
+  ports bind to `127.0.0.1`. Mounts are read-only by default. RustyDocker
+  remembers ports and mounts, and passes environment values to Docker for
+  the container being created.
+- **View logs** opens a project container’s logs in the Containers section.
 
-1. Click an item to select it. Clicking an image also shows its layers.
-2. Use **Remove selected** to delete it, or **Prune unused** to clean up things
-   Docker no longer needs.
+## Images, volumes, and networks
 
----
+Select an item to inspect it or use **Remove selected**. Click **Clean up**
+in the title bar to choose a resource type and see the items eligible for
+removal. The Images view also offers **Review untagged images**. Deleting a
+volume permanently deletes the data stored in it.
 
-## Overlays
+## Settings
 
-- **Help** (title bar) — the same guide, always available.
-- **Settings** (title bar) — refresh interval and whether stopped containers are
-  listed. Changes are saved to `~/.config/rustydocker/config.toml`.
-- **Remove / Clean up** — destructive actions always show a confirmation dialog
-  with the item name. Click **Cancel** or the dimmed background to back out.
-
-## Status colours
-
-| Dot | Meaning |
-| :--- | :--- |
-| Green | Running normally |
-| Amber | Paused or restarting |
-| Grey | Stopped |
-
-Colour is used **only** for these dots. Everything else is black, white and grey.
+Use **Settings** in the title bar to adjust the refresh interval and choose
+whether to show stopped containers. The default config is
+`~/.config/rustydocker/config.toml`, or under `$XDG_CONFIG_HOME/rustydocker`
+when it is set. Pass `--config <path>` to choose another file.

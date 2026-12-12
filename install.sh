@@ -85,7 +85,7 @@ if [[ ! -f "$TARGET_BIN" || "$FORCE_BUILD" -eq 1 ]]; then
     echo "Error: cargo not found in PATH or ~/.cargo/bin" >&2
     exit 1
   fi
-  cargo build --release
+  cargo build --locked --release -p rustydocker
 fi
 
 echo "==> Installing RustyDocker to ${PREFIX}..."

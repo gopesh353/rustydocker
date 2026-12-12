@@ -8,8 +8,7 @@ use std::sync::Arc;
 use crate::types::{ContainerStats, LogLine, LogOptions, Panel};
 use crate::{ProjectFolder, RunEnvironment, RunSettings};
 
-/// Called by the service whenever it has produced an event. The UI wires this
-/// to `egui::Context::request_repaint` so nothing polls.
+/// Called by the service when it produces an event so the UI can drain the event queue.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "docker-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bollard",
  "futures-util",
@@ -6041,7 +6041,7 @@ dependencies = [
 
 [[package]]
 name = "rustydocker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -7282,7 +7282,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
 ]

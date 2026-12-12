@@ -3,7 +3,7 @@
 //! Every overlay has visible close/cancel buttons. The scrim can also be
 //! clicked to dismiss, so no overlay depends on a keyboard shortcut.
 
-use docker_core::PruneKind;
+use docker_core::{PruneKind, Request};
 use gpui::prelude::*;
 use gpui::{Context, px};
 use gpui_kit::component::ActiveTheme as _;
@@ -23,6 +23,23 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
         let title = confirm.title.clone();
         let body = confirm.body.clone();
         let label = confirm.confirm_label.clone();
+        let items = match &confirm.request {
+            Request::RemoveReviewed { items, .. } => Some(items.as_slice()),
+            _ => None,
+        };
+        let can_accept = items.is_none_or(|items| !items.is_empty());
+        let reviewed = items.filter(|items| !items.is_empty()).map(|items| {
+            w::v_flex()
+                .id("reviewed-cleanup-items")
+                .max_h(px(250.0))
+                .overflow_y_scroll()
+                .gap_2()
+                .children(
+                    items
+                        .iter()
+                        .map(|item| gpui::div().child(item.name.clone())),
+                )
+        });
         layers = layers.child(
             w::v_flex()
                 .w(px(440.0))
@@ -40,18 +57,28 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
                         .child(w::title(title, cx)),
                 )
                 .child(w::muted(body, cx))
+                .children(reviewed)
                 .child(
                     w::h_flex()
                         .justify_end()
                         .gap_2()
                         .child(
-                            w::button("confirm-cancel", "Cancel", w::Btn::Ghost, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.confirm_cancel(cx))),
+                            w::button(
+                                "confirm-cancel",
+                                if can_accept { "Cancel" } else { "Close" },
+                                w::Btn::Ghost,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm_cancel(cx))),
                         )
-                        .child(
-                            w::button("confirm-accept", label.as_str(), w::Btn::Danger, cx)
-                                .on_click(cx.listener(|this, _, _, cx| this.confirm_accept(cx))),
-                        ),
+                        .when(can_accept, |buttons| {
+                            buttons.child(
+                                w::button("confirm-accept", label.as_str(), w::Btn::Danger, cx)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.confirm_accept(cx)),
+                                    ),
+                            )
+                        }),
                 ),
         );
     }
@@ -68,12 +95,14 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
     if app.show_custom {
         layers = layers.child(custom_overlay(app, cx));
     }
+    layers = layers.children(super::project_dialogs::render(app, cx));
 
     // scrim
     if app.show_help
         || app.show_config
         || app.show_bulk
         || app.show_custom
+        || app.project_ui.has_dialog()
         || app.state.confirm.is_some()
     {
         let scrim = gpui::div()
@@ -115,7 +144,7 @@ const STEPS: &[(&str, &str)] = &[
     ),
     (
         "Clean up",
-        "Use Prune unused in Images, Volumes or Networks to remove things you no longer need.",
+        "Open Clean up to review the items Docker can remove.",
     ),
 ];
 
@@ -326,8 +355,8 @@ fn bulk_overlay(cx: &mut Context<RustyDocker>) -> gpui::AnyElement {
     let t = cx.theme().clone();
     let kinds = [
         ("Stopped containers", PruneKind::Containers),
-        ("Dangling images", PruneKind::Images),
-        ("Unused volumes", PruneKind::Volumes),
+        ("Untagged images", PruneKind::Images),
+        ("Unused local volumes", PruneKind::Volumes),
         ("Unused networks", PruneKind::Networks),
     ];
     let mut col = w::v_flex()
@@ -346,7 +375,7 @@ fn bulk_overlay(cx: &mut Context<RustyDocker>) -> gpui::AnyElement {
                 .child(w::title("Clean up", cx)),
         )
         .child(w::muted(
-            "Remove things you no longer need. This cannot be undone.",
+            "Choose a category to see which items can be removed.",
             cx,
         ));
     for (i, (label, kind)) in kinds.iter().enumerate() {
@@ -360,7 +389,7 @@ fn bulk_overlay(cx: &mut Context<RustyDocker>) -> gpui::AnyElement {
                 cx,
             )
             .w_full()
-            .on_click(cx.listener(move |this, _, _, cx| this.prune(kind, cx))),
+            .on_click(cx.listener(move |this, _, _, cx| this.review_cleanup(kind, cx))),
         );
     }
     col.child(w::h_flex().justify_end().child(
@@ -394,7 +423,7 @@ fn custom_overlay(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> gpui::Any
         .border_1()
         .border_color(t.border)
         .rounded(px(10.0))
-        .child(w::title("Run a command", cx))
+        .child(w::title("Saved commands", cx))
         .child(w::muted(
             if container.is_some() {
                 "Runs inside the selected container.".to_string()

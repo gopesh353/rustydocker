@@ -60,19 +60,18 @@ pub fn title_bar(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoE
                     w::button("titlebar-theme", theme_label, w::Btn::Ghost, cx)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(cx, window))),
                 )
-                .child(
-                    w::button_icon(
-                        "titlebar-cleanup",
-                        "icons/trash.svg",
-                        "Clean up",
-                        w::Btn::Ghost,
-                        cx,
+                .when(app.state.engine.is_some(), |bar| {
+                    bar.child(
+                        w::button_icon(
+                            "titlebar-cleanup",
+                            "icons/trash.svg",
+                            "Clean up",
+                            w::Btn::Ghost,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_bulk(cx))),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_bulk = true;
-                        cx.notify();
-                    })),
-                )
+                })
                 .child(
                     w::button_icon(
                         "titlebar-settings",
@@ -122,7 +121,11 @@ pub fn rail(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElemen
     for (panel, title, icon) in RAIL_ITEMS.iter() {
         let panel = *panel;
         let is_active = panel == active;
-        let count = app.state.panel_len(panel);
+        let count = if panel == Panel::Projects {
+            super::projects::project_rows(app).len()
+        } else {
+            app.state.panel_len(panel)
+        };
         let (fg, bg) = if is_active {
             (t.foreground, t.muted)
         } else {

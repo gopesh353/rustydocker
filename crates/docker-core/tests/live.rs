@@ -18,6 +18,10 @@ fn prefix() -> String {
         .expect("RUSTYDOCKER_E2E_PREFIX must be set; run scripts/e2e-docker.sh")
 }
 
+fn fixture_image() -> String {
+    std::env::var("RUSTYDOCKER_E2E_IMAGE").expect("run scripts/e2e-docker.sh")
+}
+
 fn service() -> ServiceHandle {
     spawn(None, Arc::new(|| {}))
 }
@@ -224,7 +228,7 @@ fn lists_images_and_layer_history() {
     assert!(!images.is_empty(), "daemon reported no images at all");
     let image = images
         .iter()
-        .find(|image| image.tags.iter().any(|tag| tag.starts_with("alpine")))
+        .find(|image| image.tags.contains(&fixture_image()))
         .unwrap_or(&images[0])
         .clone();
 
@@ -343,7 +347,15 @@ fn runs_custom_command_in_container() {
 fn removes_a_stopped_container_created_for_the_test() {
     let handle = service();
     let name = format!("{}-rm", prefix());
-    docker(&["run", "-d", "--name", &name, "alpine", "sleep", "60"]);
+    docker(&[
+        "run",
+        "-d",
+        "--name",
+        &name,
+        &fixture_image(),
+        "sleep",
+        "60",
+    ]);
     let id = container_id(&handle, &name);
     docker(&["stop", &name]);
 
@@ -390,6 +402,44 @@ fn removes_scratch_volume_and_network() {
     });
     let message = expect_action_done(&handle, Duration::from_secs(30));
     assert!(message.contains(&network), "unexpected message: {message}");
+}
+
+#[test]
+#[ignore = "needs a live Docker daemon; see scripts/e2e-docker.sh"]
+fn cleanup_removes_only_reviewed_unused_volumes() {
+    let handle = service();
+    let reviewed = format!("{}-reviewed", prefix());
+    let later = format!("{}-created-after-review", prefix());
+    let used = format!("{}-vol", prefix());
+    docker(&["volume", "create", &reviewed]);
+
+    let kind = docker_core::PruneKind::Volumes;
+    handle.send(Request::PreviewCleanup(kind));
+    let event = wait_for(&handle, Duration::from_secs(15), |event| {
+        matches!(event, Event::CleanupPreview { kind: candidate, .. } if *candidate == kind)
+    })
+    .expect("cleanup preview event");
+    let Event::CleanupPreview { result, .. } = event else {
+        unreachable!()
+    };
+    let items = result.expect("cleanup candidates");
+    assert!(!items.iter().any(|item| item.id == used));
+    let item = items
+        .into_iter()
+        .find(|item| item.id == reviewed)
+        .expect("reviewed volume");
+    docker(&["volume", "create", &later]);
+
+    handle.send(Request::RemoveReviewed {
+        kind,
+        items: vec![item],
+    });
+    let message = expect_action_done(&handle, Duration::from_secs(15));
+    assert!(message.contains("Removed 1"), "{message}");
+    let volumes = docker(&["volume", "ls", "--format", "{{.Name}}"]);
+    assert!(!volumes.lines().any(|volume| volume == reviewed));
+    assert!(volumes.lines().any(|volume| volume == later));
+    assert!(volumes.lines().any(|volume| volume == used));
 }
 
 #[test]
@@ -441,4 +491,221 @@ fn discovers_compose_project_and_actions() {
         message.contains("restarted"),
         "unexpected compose message: {message}"
     );
+
+    let ids: Vec<_> = found
+        .services
+        .iter()
+        .filter_map(|service| service.container_id.as_deref())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    handle.send(Request::ComposeAction {
+        project: project.clone(),
+        action: docker_core::ComposeAction::StopProject,
+    });
+    let message = expect_action_done(&handle, Duration::from_secs(90));
+    assert!(message.contains("stopped"), "{message}");
+    for id in ids {
+        assert_eq!(
+            docker(&["inspect", "--format", "{{.State.Running}}", id]),
+            "false"
+        );
+    }
+    docker(&["network", "inspect", &format!("{project}_default")]);
+}
+
+fn validate_folder(
+    handle: &ServiceHandle,
+    directory: std::path::PathBuf,
+) -> Result<docker_core::ProjectFolder, String> {
+    handle.send(Request::ValidateProjectFolder {
+        ticket: "live-test".into(),
+        directory,
+    });
+    match wait_for(handle, Duration::from_secs(20), |event| {
+        matches!(event, Event::ProjectFolderValidated { .. })
+    })
+    .expect("project folder result")
+    {
+        Event::ProjectFolderValidated { ticket, result } => {
+            assert_eq!(ticket, "live-test");
+            result
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+#[ignore = "needs a live Docker daemon; see scripts/e2e-docker.sh"]
+fn starts_saved_compose_folder_and_rejects_conflicting_folder() {
+    use docker_core::{ComposeAction, ProjectKind};
+    let handle = service();
+    let root = std::path::PathBuf::from(std::env::var("RUSTYDOCKER_E2E_COMPOSE_DIR").unwrap());
+    let directory = root.join("saved project");
+    std::fs::create_dir(&directory).unwrap();
+    let name = format!("{}-saved", prefix());
+    std::fs::write(
+        directory.join(".env"),
+        format!("COMPOSE_PROJECT_NAME={name}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("compose.yaml"),
+        format!(
+            "services:\n  web:\n    image: {}\n    command: [\"sleep\", \"120\"]\n",
+            fixture_image()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("compose.override.yaml"),
+        "services:\n  web:\n    environment:\n      FROM_OVERRIDE: ready\n",
+    )
+    .unwrap();
+    std::fs::write(directory.join("Dockerfile"), "FROM scratch\n").unwrap();
+    let folder = validate_folder(&handle, directory).expect("valid Compose folder");
+    assert_eq!(folder.kind, ProjectKind::Compose { name: name.clone() });
+    let name_filter = format!("label=com.docker.compose.project={name}");
+    assert!(docker(&["ps", "-aq", "--filter", &name_filter]).is_empty());
+
+    let send = |action| {
+        handle.send(Request::SavedComposeAction {
+            folder: folder.clone(),
+            action,
+        })
+    };
+    send(ComposeAction::UpProject);
+    expect_action_done(&handle, Duration::from_secs(90));
+    let id = docker(&["ps", "-q", "--filter", &name_filter]);
+    assert!(!id.is_empty());
+    assert_eq!(docker(&["exec", &id, "printenv", "FROM_OVERRIDE"]), "ready");
+
+    let conflict = root.join("conflicting-folder");
+    std::fs::create_dir(&conflict).unwrap();
+    std::fs::write(
+        conflict.join("compose.yaml"),
+        format!(
+            "name: {name}\nservices:\n  web:\n    image: {}\n",
+            fixture_image()
+        ),
+    )
+    .unwrap();
+    assert!(
+        validate_folder(&handle, conflict)
+            .unwrap_err()
+            .contains("different folder")
+    );
+
+    send(ComposeAction::StopProject);
+    expect_action_done(&handle, Duration::from_secs(40));
+    assert_eq!(
+        docker(&["inspect", "--format", "{{.State.Status}}", &id]),
+        "exited"
+    );
+    send(ComposeAction::DownProject);
+    expect_action_done(&handle, Duration::from_secs(40));
+    assert!(docker(&["ps", "-aq", "--filter", &name_filter]).is_empty());
+    assert!(folder.directory.is_dir());
+}
+
+#[test]
+#[ignore = "needs a live Docker daemon; see scripts/e2e-docker.sh"]
+fn builds_dockerfile_project_and_applies_container_settings() {
+    use docker_core::{BindMount, ProjectKind, RunEnvironment, RunPort, RunSettings};
+    let handle = service();
+    let root = std::path::PathBuf::from(std::env::var("RUSTYDOCKER_E2E_COMPOSE_DIR").unwrap());
+    let directory = root.join("Dockerfile project");
+    std::fs::create_dir(&directory).unwrap();
+    let mount = directory.join("test data");
+    std::fs::create_dir(&mount).unwrap();
+    std::fs::write(mount.join("index.html"), "rustydocker project test").unwrap();
+    let dockerfile = directory.join("Dockerfile");
+    std::fs::write(&dockerfile, "INVALID_INSTRUCTION test\n").unwrap();
+    let folder = validate_folder(&handle, directory).expect("valid Dockerfile folder");
+    assert_eq!(folder.kind, ProjectKind::Dockerfile);
+    let id = std::env::var("RUSTYDOCKER_E2E_FOLDER_ID").unwrap();
+    let name = format!("rustydocker-{id}");
+    let settings = RunSettings {
+        ports: vec![RunPort {
+            container: 8080,
+            host: None,
+        }],
+        mounts: vec![BindMount {
+            source: mount,
+            destination: "/www".into(),
+            writable: false,
+        }],
+    };
+    let run = || {
+        handle.send(Request::BuildProject {
+            id: id.clone(),
+            directory: folder.directory.clone(),
+            settings: settings.clone(),
+            environment: RunEnvironment(vec![("APP_MODE".into(), "hello world".into())]),
+        });
+        match wait_for(&handle, Duration::from_secs(120), |event| {
+            matches!(event, Event::ProjectBuildFinished { .. })
+        })
+        .expect("build result")
+        {
+            Event::ProjectBuildFinished { result, .. } => result,
+            _ => unreachable!(),
+        }
+    };
+    assert!(run().unwrap_err().contains("Docker build failed"));
+    let filter = format!("name=^/{name}$");
+    assert!(docker(&["ps", "-aq", "--filter", &filter]).is_empty());
+    std::fs::write(
+        &dockerfile,
+        format!(
+            "FROM {}\nCMD [\"rustydocker-fixture-no-such-executable\"]\n",
+            fixture_image()
+        ),
+    )
+    .unwrap();
+    assert!(
+        run()
+            .unwrap_err()
+            .contains("rustydocker-fixture-no-such-executable")
+    );
+    assert!(docker(&["ps", "-aq", "--filter", &filter]).is_empty());
+    std::fs::write(
+        &dockerfile,
+        format!("FROM {}\nCMD [\"sleep\", \"300\"]\n", fixture_image()),
+    )
+    .unwrap();
+    let container = run().expect("Dockerfile project container started");
+    assert_eq!(
+        docker(&["exec", &container, "printenv", "APP_MODE"]),
+        "hello world"
+    );
+    assert_eq!(
+        docker(&["exec", &container, "cat", "/www/index.html"]),
+        "rustydocker project test"
+    );
+    assert!(docker(&["port", &container, "8080/tcp"]).starts_with("127.0.0.1:"));
+    assert_eq!(
+        docker(&[
+            "inspect",
+            "--format",
+            "{{(index .Mounts 0).RW}}",
+            &container
+        ]),
+        "false"
+    );
+
+    for action in [
+        ContainerAction::Stop,
+        ContainerAction::Start,
+        ContainerAction::Restart,
+        ContainerAction::Stop,
+        ContainerAction::Remove,
+    ] {
+        handle.send(Request::ContainerAction {
+            id: container.clone(),
+            action,
+        });
+        expect_action_done(&handle, Duration::from_secs(40));
+    }
+    assert!(docker(&["ps", "-aq", "--filter", &filter]).is_empty());
+    assert!(folder.directory.is_dir());
 }

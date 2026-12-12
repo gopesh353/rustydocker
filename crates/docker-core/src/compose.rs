@@ -31,7 +31,7 @@ const CUSTOM_OUTPUT_LIMIT: usize = 8 * 1024;
 const ERROR_TAIL_LINES: usize = 20;
 
 /// Filenames `docker compose` itself looks for, in its own order.
-const COMPOSE_FILES: [&str; 4] = [
+pub(crate) const COMPOSE_FILES: [&str; 4] = [
     "compose.yaml",
     "compose.yml",
     "docker-compose.yaml",
@@ -52,7 +52,7 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ComposeProject>, DockerE
         .await
         .map_err(DockerError::api)?;
 
-    let mut projects: BTreeMap<String, ComposeProject> = BTreeMap::new();
+    let mut projects: BTreeMap<(String, String), ComposeProject> = BTreeMap::new();
     for item in items {
         let labels = item.labels.unwrap_or_default();
         let Some(name) = labels
@@ -64,6 +64,13 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ComposeProject>, DockerE
         };
 
         let working_dir = labels.get(LABEL_WORKING_DIR).cloned().unwrap_or_default();
+        let working_dir = if Path::new(&working_dir).is_absolute() {
+            std::fs::canonicalize(&working_dir)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or(working_dir)
+        } else {
+            working_dir
+        };
         let config_files = labels
             .get(LABEL_CONFIG_FILES)
             .map(|value| parse_config_files(value))
@@ -93,7 +100,7 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ComposeProject>, DockerE
         let image = item.image.filter(|image| !image.is_empty());
 
         let project = projects
-            .entry(name.to_owned())
+            .entry((name.to_owned(), working_dir.clone()))
             .or_insert_with(|| ComposeProject {
                 name: name.to_owned(),
                 working_dir: String::new(),
@@ -134,6 +141,7 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ComposeProject>, DockerE
 /// arrays only (never string interpolation).
 pub(crate) async fn action(
     docker: &Docker,
+    host: &str,
     project: &str,
     action: ComposeAction,
 ) -> Result<String, DockerError> {
@@ -142,25 +150,96 @@ pub(crate) async fn action(
             "compose project name is empty".to_owned(),
         ));
     }
-    let dir = resolve_working_dir(docker, project).await?;
+    let compose = resolve_project(docker, project).await?;
     let args = action_args(&action)?;
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    run_compose(&dir, project, &argv, COMPOSE_TIMEOUT).await?;
+    run_discovered_compose(host, &compose, &argv, COMPOSE_TIMEOUT).await?;
     Ok(action_message(project, &action))
 }
 
-pub(crate) async fn inspect(docker: &Docker, project: &str) -> Result<String, DockerError> {
+pub(crate) async fn folder_name(host: &str, directory: &Path) -> Result<String, DockerError> {
+    let output = run_compose(
+        host,
+        directory,
+        None,
+        &[],
+        &["config", "--format", "json"],
+        INSPECT_TIMEOUT,
+    )
+    .await?;
+    let model: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+        DockerError::Other("Compose did not return a valid project configuration.".into())
+    })?;
+    model
+        .get("name")
+        .and_then(|name| name.as_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| DockerError::Other("Compose did not return a project name.".into()))
+}
+
+pub(crate) async fn ensure_folder_owner(
+    docker: &Docker,
+    directory: &Path,
+    name: &str,
+) -> Result<(), DockerError> {
+    if list(docker)
+        .await?
+        .iter()
+        .any(|p| p.name == name && Path::new(&p.working_dir) != directory)
+    {
+        return Err(DockerError::Other(format!(
+            "Compose project \"{name}\" already belongs to a different folder."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) async fn folder_action(
+    docker: &Docker,
+    host: &str,
+    directory: &Path,
+    name: &str,
+    action: ComposeAction,
+) -> Result<String, DockerError> {
+    let current = crate::project::canonical_folder(directory)?;
+    if current != directory
+        || !COMPOSE_FILES
+            .iter()
+            .any(|file| current.join(file).is_file())
+    {
+        return Err(DockerError::Other(
+            "The saved Compose folder changed. Forget it and add it again.".into(),
+        ));
+    }
+    if folder_name(host, directory).await? != name {
+        return Err(DockerError::Other(
+            "The Compose project name changed. Forget the folder and add it again.".into(),
+        ));
+    }
+    ensure_folder_owner(docker, directory, name).await?;
+    let args = action_args(&action)?;
+    let argv: Vec<_> = args.iter().map(String::as_str).collect();
+    run_compose(host, directory, Some(name), &[], &argv, COMPOSE_TIMEOUT).await?;
+    Ok(action_message(name, &action))
+}
+
+pub(crate) async fn inspect(
+    docker: &Docker,
+    host: &str,
+    project: &str,
+) -> Result<String, DockerError> {
     if project.trim().is_empty() {
         return Err(DockerError::Other(
             "compose project name is empty".to_owned(),
         ));
     }
-    let dir = resolve_working_dir(docker, project).await?;
+    let compose = resolve_project(docker, project).await?;
 
-    let output = run_compose(
-        &dir,
-        project,
+    let output = run_discovered_compose(
+        host,
+        &compose,
         &["config", "--format", "json"],
         INSPECT_TIMEOUT,
     )
@@ -215,7 +294,11 @@ pub(crate) fn open(path: &std::path::Path) -> Result<String, DockerError> {
 /// `command` comes from the user's own config file only. It is passed as a
 /// single argv element, so it is interpreted by the container shell but never
 /// by the host shell.
-pub(crate) async fn run_custom(container: &str, command: &str) -> Result<String, DockerError> {
+pub(crate) async fn run_custom(
+    host: &str,
+    container: &str,
+    command: &str,
+) -> Result<String, DockerError> {
     if container.trim().is_empty() {
         return Err(DockerError::Other(
             "custom command has no container".to_owned(),
@@ -226,7 +309,7 @@ pub(crate) async fn run_custom(container: &str, command: &str) -> Result<String,
     }
 
     let mut cmd = tokio::process::Command::new("docker");
-    cmd.arg("exec")
+    cmd.args(["--host", host, "exec"])
         .arg(container)
         .arg("sh")
         .arg("-lc")
@@ -298,13 +381,21 @@ pub(crate) async fn run_custom(container: &str, command: &str) -> Result<String,
 
 /// Find the working directory recorded in compose labels and verify it still
 /// exists. Never guesses: an unknown project or missing directory is an error.
-async fn resolve_working_dir(docker: &Docker, project: &str) -> Result<PathBuf, DockerError> {
+async fn resolve_project(docker: &Docker, project: &str) -> Result<ComposeProject, DockerError> {
     let projects = list(docker).await?;
-    let Some(found) = projects.iter().find(|candidate| candidate.name == project) else {
+    let mut matching = projects
+        .into_iter()
+        .filter(|candidate| candidate.name == project);
+    let Some(found) = matching.next() else {
         return Err(DockerError::Other(format!(
             "unknown compose project: {project}"
         )));
     };
+    if matching.next().is_some() {
+        return Err(DockerError::Other(format!(
+            "Multiple folders use Compose project name \"{project}\"."
+        )));
+    }
 
     let raw = found.working_dir.trim();
     if raw.is_empty() {
@@ -324,7 +415,7 @@ async fn resolve_working_dir(docker: &Docker, project: &str) -> Result<PathBuf, 
             dir.display()
         )));
     }
-    Ok(dir)
+    Ok(found)
 }
 
 fn action_args(action: &ComposeAction) -> Result<Vec<String>, DockerError> {
@@ -339,6 +430,7 @@ fn action_args(action: &ComposeAction) -> Result<Vec<String>, DockerError> {
     };
     Ok(match action {
         ComposeAction::UpProject => vec!["up".into(), "-d".into()],
+        ComposeAction::StopProject => vec!["stop".into()],
         ComposeAction::DownProject => vec!["down".into()],
         ComposeAction::RestartProject => vec!["restart".into()],
         ComposeAction::UpService { service: name } => {
@@ -357,6 +449,7 @@ fn action_message(project: &str, action: &ComposeAction) -> String {
     match action {
         ComposeAction::UpProject => format!("brought up project {project}"),
         ComposeAction::DownProject => format!("took down project {project}"),
+        ComposeAction::StopProject => format!("stopped project {project}"),
         ComposeAction::RestartProject => format!("restarted project {project}"),
         ComposeAction::UpService { service } => {
             format!("brought up service {service} in {project}")
@@ -371,19 +464,43 @@ fn action_message(project: &str, action: &ComposeAction) -> String {
 }
 
 /// `docker compose -p <project> --project-directory <dir> <args>`.
+async fn run_discovered_compose(
+    host: &str,
+    compose: &ComposeProject,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output, DockerError> {
+    run_compose(
+        host,
+        Path::new(&compose.working_dir),
+        Some(&compose.name),
+        &compose.config_files,
+        args,
+        timeout,
+    )
+    .await
+}
+
 async fn run_compose(
-    dir: &Path,
-    project: &str,
+    host: &str,
+    directory: &Path,
+    project: Option<&str>,
+    files: &[String],
     args: &[&str],
     timeout: Duration,
 ) -> Result<std::process::Output, DockerError> {
     let mut cmd = tokio::process::Command::new("docker");
-    cmd.arg("compose")
-        .arg("-p")
-        .arg(project)
+    cmd.args(["--host", host, "compose"])
         .arg("--project-directory")
-        .arg(dir)
-        .args(args)
+        .arg(directory)
+        .current_dir(directory);
+    if let Some(project) = project {
+        cmd.args(["-p", project]);
+    }
+    for file in files {
+        cmd.arg("-f").arg(file);
+    }
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -422,8 +539,9 @@ async fn run_compose(
             detail
         };
         return Err(DockerError::Other(format!(
-            "docker compose {} failed for project {project} (exit {code}): {detail}",
-            args.join(" ")
+            "docker compose {} failed in {} (exit {code}): {detail}",
+            args.join(" "),
+            directory.display()
         )));
     }
 

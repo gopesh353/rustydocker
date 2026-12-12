@@ -116,18 +116,33 @@ impl PortBinding {
         }
     }
 
-    /// Best-effort browser URL for the first HTTP-ish published port.
-    pub fn http_url(&self) -> Option<String> {
-        if self.protocol != "tcp" {
-            return None;
-        }
+    /// Address for a port published on the Docker host.
+    pub fn published_address(&self) -> Option<String> {
         let host = self.host_port?;
         let ip = self
             .host_ip
             .as_deref()
             .filter(|ip| !ip.is_empty() && *ip != "0.0.0.0" && *ip != "::")
             .unwrap_or("localhost");
-        Some(format!("http://{ip}:{host}"))
+        if ip.contains(':') {
+            Some(format!("[{ip}]:{host}"))
+        } else {
+            Some(format!("{ip}:{host}"))
+        }
+    }
+
+    /// Best-effort browser URL for a published TCP port.
+    pub fn http_url(&self) -> Option<String> {
+        if self.protocol != "tcp" {
+            return None;
+        }
+        let address = self.published_address()?;
+        let scheme = if self.container_port == 443 {
+            "https"
+        } else {
+            "http"
+        };
+        Some(format!("{scheme}://{address}"))
     }
 }
 

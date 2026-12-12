@@ -45,6 +45,18 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
     let running = state.is_running();
     let paused = matches!(state, ContainerState::Paused);
     let can_open_browser = container.and_then(|c| c.first_http_url()).is_some();
+    let ports = container
+        .into_iter()
+        .flat_map(|container| &container.ports)
+        .filter_map(|port| {
+            Some(format!(
+                "{} → {}/{}",
+                port.published_address()?,
+                port.container_port,
+                port.protocol
+            ))
+        })
+        .collect::<Vec<_>>();
     let status = state_status(state);
     let state_text = state_label(state);
     let short_id = id.chars().take(12).collect::<String>();
@@ -98,30 +110,30 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
         );
     }
 
-    actions = actions.child(
-        w::button_icon(
-            "detail-restart",
-            "icons/rotate-ccw.svg",
-            "Restart",
-            w::Btn::Ghost,
-            cx,
-        )
-        .on_click(cx.listener(|this, _, _, cx| this.restart_selected(cx))),
-    );
-
-    if running || paused {
-        let (icon, label, id) = if paused {
-            ("icons/play.svg", "Resume", "detail-resume")
-        } else {
-            ("icons/pause.svg", "Pause", "detail-pause")
-        };
+    if paused {
         actions = actions.child(
-            w::button_icon(id, icon, label, w::Btn::Ghost, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.pause_unpause_selected(cx))),
+            w::button_icon(
+                "detail-resume",
+                "icons/play.svg",
+                "Resume",
+                w::Btn::Subtle,
+                cx,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.pause_unpause_selected(cx))),
         );
     }
 
-    if running {
+    if state == ContainerState::Running {
+        actions = actions.child(
+            w::button_icon(
+                "detail-restart",
+                "icons/rotate-ccw.svg",
+                "Restart",
+                w::Btn::Ghost,
+                cx,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.restart_selected(cx))),
+        );
         actions = actions.child(
             w::button_icon(
                 "detail-terminal",
@@ -130,19 +142,9 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
                 w::Btn::Ghost,
                 cx,
             )
-            .on_click(cx.listener(|this, _, _, cx| this.exec_shell(cx))),
-        );
-        actions = actions.child(
-            w::button_icon(
-                "detail-commands",
-                "icons/scroll-text.svg",
-                "Run command…",
-                w::Btn::Ghost,
-                cx,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_custom = true;
-                cx.notify();
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.exec_shell(cx);
+                window.focus(&this.terminal_focus, cx);
             })),
         );
         if can_open_browser {
@@ -160,15 +162,56 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
     }
 
     actions = actions.child(
-        w::button_icon(
-            "detail-remove",
-            "icons/trash.svg",
-            "Remove",
-            w::Btn::Danger,
+        w::button(
+            "detail-more",
+            if app.show_container_actions {
+                "Fewer actions"
+            } else {
+                "More"
+            },
+            w::Btn::Ghost,
             cx,
         )
-        .on_click(cx.listener(|this, _, _, cx| this.request_delete(cx))),
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.show_container_actions = !this.show_container_actions;
+            cx.notify();
+        })),
     );
+    let more = app.show_container_actions.then(|| {
+        let mut row = w::h_flex().items_center().gap_2().flex_wrap().px_3().pb_2();
+        if state == ContainerState::Running {
+            row = row
+                .child(
+                    w::button("detail-pause", "Pause", w::Btn::Subtle, cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.show_container_actions = false;
+                            this.pause_unpause_selected(cx);
+                        },
+                    )),
+                )
+                .child(
+                    w::button("detail-commands", "Saved commands", w::Btn::Subtle, cx).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_container_actions = false;
+                            this.show_custom = true;
+                            cx.notify();
+                        }),
+                    ),
+                );
+        }
+        if running {
+            row.child(w::muted("Stop the container to remove it.", cx))
+        } else {
+            row.child(
+                w::button("detail-remove", "Remove container…", w::Btn::Danger, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.show_container_actions = false;
+                        this.request_delete(cx);
+                    }),
+                ),
+            )
+        }
+    });
 
     // Tabs are large, labelled click targets.
     let tab = app.state.detail_tab;
@@ -228,6 +271,18 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
         .h_full()
         .child(header)
         .child(actions)
+        .children(more)
+        .when(!ports.is_empty(), |detail| {
+            detail.child(
+                w::h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .px_3()
+                    .pb_1()
+                    .child(w::muted("Published on the Docker host", cx))
+                    .children(ports.into_iter().map(|port| w::muted(port, cx))),
+            )
+        })
         .child(strip)
         .child(body)
         .into_any_element()

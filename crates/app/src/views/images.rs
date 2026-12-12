@@ -128,11 +128,11 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
                 w::button_icon(
                     "images-prune",
                     "icons/trash.svg",
-                    "Prune unused",
+                    "Review untagged images",
                     w::Btn::Ghost,
                     cx,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.prune(PruneKind::Images, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.review_cleanup(PruneKind::Images, cx))),
             );
     }
 

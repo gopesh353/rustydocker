@@ -2,6 +2,7 @@
 //!
 //! OWNER: worker W5 (custom commands + in-app editor).
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,7 @@ pub struct Config {
     /// when missing.
     pub terminal: Option<String>,
     pub custom_commands: Vec<CustomCommand>,
+    pub project_folders: Vec<SavedProject>,
 }
 
 impl Default for Config {
@@ -40,8 +42,17 @@ impl Default for Config {
             show_stopped: true,
             terminal: None,
             custom_commands: Vec::new(),
+            project_folders: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProject {
+    pub id: String,
+    pub folder: docker_core::ProjectFolder,
+    #[serde(default)]
+    pub settings: docker_core::RunSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,15 +178,19 @@ impl Config {
 
     #[allow(dead_code)] // wired up by Phase 2 (config editor)
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path
+        let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-        }
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
         let text = toml::to_string_pretty(self).map_err(|err| err.to_string())?;
-        std::fs::write(path, text).map_err(|err| format!("cannot write {}: {err}", path.display()))
+        let file_error = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(file_error)?;
+        file.write_all(text.as_bytes()).map_err(file_error)?;
+        file.as_file().sync_all().map_err(file_error)?;
+        file.persist(path).map_err(|err| file_error(err.error))?;
+        Ok(())
     }
 
     /// Custom commands that apply to `panel`, in config order.
@@ -201,5 +216,56 @@ pub enum ThemeChoice {
 impl ThemeChoice {
     pub fn is_dark(self) -> bool {
         matches!(self, ThemeChoice::Dark)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use docker_core::{BindMount, ProjectFolder, ProjectKind, RunPort, RunSettings};
+
+    #[test]
+    fn saves_project_folders_and_loads_older_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("custom config.toml");
+        std::fs::write(&path, "refresh_ms = 2500\n").unwrap();
+        let (mut config, warning) = Config::load_reporting(Some(&path));
+        assert!(warning.is_none());
+        assert!(config.project_folders.is_empty());
+
+        config.project_folders = vec![
+            SavedProject {
+                id: "11111111111111111111111111111111".into(),
+                folder: ProjectFolder {
+                    directory: directory.path().join("compose project"),
+                    kind: ProjectKind::Compose {
+                        name: "local-app".into(),
+                    },
+                },
+                settings: RunSettings::default(),
+            },
+            SavedProject {
+                id: "22222222222222222222222222222222".into(),
+                folder: ProjectFolder {
+                    directory: directory.path().join("Dockerfile project"),
+                    kind: ProjectKind::Dockerfile,
+                },
+                settings: RunSettings {
+                    ports: vec![RunPort {
+                        container: 8080,
+                        host: None,
+                    }],
+                    mounts: vec![BindMount {
+                        source: directory.path().join("host data"),
+                        destination: "/data".into(),
+                        writable: false,
+                    }],
+                },
+            },
+        ];
+        config.save_to(&path).unwrap();
+        let (loaded, warning) = Config::load_reporting(Some(&path));
+        assert!(warning.is_none());
+        assert_eq!(loaded, config);
     }
 }

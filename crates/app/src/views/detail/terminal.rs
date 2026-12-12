@@ -18,13 +18,35 @@ use crate::app::RustyDocker;
 
 pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElement {
     let Some(term) = app.terminal.as_ref() else {
-        return w::empty_state(
-            "icons/terminal.svg",
-            "No terminal open",
-            "Click Open terminal above to start a shell inside this container.",
-            cx,
-        )
-        .into_any_element();
+        let running = app
+            .selected_container_id()
+            .and_then(|id| app.state.selected_container(&id))
+            .is_some_and(|container| container.state == docker_core::ContainerState::Running);
+        return w::v_flex()
+            .flex_1()
+            .justify_center()
+            .items_center()
+            .gap_3()
+            .child(w::title("No terminal open", cx))
+            .child(w::muted(
+                if running {
+                    "Open a shell inside this container."
+                } else {
+                    "Start or resume the container to open a terminal."
+                },
+                cx,
+            ))
+            .when(running, |panel| {
+                panel.child(
+                    w::button("terminal-open", "Open terminal", w::Btn::Accent, cx).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.exec_shell(cx);
+                            window.focus(&this.terminal_focus, cx);
+                        }),
+                    ),
+                )
+            })
+            .into_any_element();
     };
 
     let t = cx.theme().clone();
@@ -83,6 +105,7 @@ pub fn render(app: &RustyDocker, cx: &mut Context<RustyDocker>) -> impl IntoElem
         .min_w_0()
         .min_h_0()
         .cursor_text()
+        .on_click(cx.listener(|this, _, window, cx| window.focus(&this.terminal_focus, cx)))
         // proper terminal: forward every key to the PTY
         .on_key_down(cx.listener(|this, event, _, cx| this.terminal_key(event, cx)))
         // scrollback

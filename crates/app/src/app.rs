@@ -1,5 +1,6 @@
 //! Root view + service pumping.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use docker_core::{ContainerAction, Event, LogOptions, Panel, PruneKind, Request, ServiceHandle};
@@ -20,6 +21,11 @@ use crate::state::{AppState, Confirm, DetailTab, InspectView, LayersView, Toast}
 pub struct RustyDocker {
     pub state: AppState,
     service: ServiceHandle,
+    socket: Option<PathBuf>,
+    pub config_path: PathBuf,
+    pub project_selection: Option<crate::views::projects::ProjectKey>,
+    pub project_ui: crate::views::project_dialogs::ProjectUi,
+    service_pump: Task<()>,
     focus: FocusHandle,
     pub filter: Entity<InputState>,
     pub logs_search: Entity<InputState>,
@@ -31,6 +37,13 @@ pub struct RustyDocker {
     _inspect_sub: Subscription,
     /// Per-panel selection index.
     pub selection: [usize; 5],
+    container_selection: Option<String>,
+    pub containers_loaded: bool,
+    pub container_list_error: Option<String>,
+    cleanup_pending: Option<PruneKind>,
+    pub example_progress: Option<&'static str>,
+    pub example_error: Option<String>,
+    example_selection: Option<String>,
     /// Container whose logs are currently streamed.
     pub watched: Option<String>,
     pub logs_scroll: UniformListScrollHandle,
@@ -39,8 +52,10 @@ pub struct RustyDocker {
     pub show_config: bool,
     pub show_bulk: bool,
     pub show_custom: bool,
+    pub show_container_actions: bool,
     /// In-app container shell, if open.
     pub terminal: Option<crate::terminal::Terminal>,
+    terminal_task: Option<Task<()>>,
     // config draft (simple fields)
     pub cfg: ConfigDraft,
     _tasks: Vec<Task<()>>,
@@ -54,22 +69,19 @@ pub struct ConfigDraft {
 
 impl RustyDocker {
     pub fn new(args: crate::Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (cfg, _warning) = Config::load_reporting(args.config.as_deref());
+        let config_path = args.config.clone().unwrap_or_else(Config::path);
+        let (cfg, _warning) = Config::load_reporting(Some(&config_path));
         let cfg = {
             let mut cfg = cfg;
             if let Some(ms) = args.refresh_ms {
                 cfg.refresh_ms = ms;
-            }
-            if let Some(sock) = args.socket.clone() {
-                // socket override handled at spawn time
-                let _ = sock;
             }
             cfg
         };
         let refresh_ms = cfg.refresh_ms;
         let socket = args.socket.clone();
 
-        let (service, wake_rx) = service::connect_split(socket);
+        let (service, wake_rx) = service::connect_split(socket.clone());
 
         let state = AppState::new(cfg);
 
@@ -78,8 +90,14 @@ impl RustyDocker {
         let inspect_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search fields…"));
         let filter_sub = cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                let previous = this.selected_container_id();
                 this.state.filter = input.read(cx).value().to_string();
                 this.clamp_selection();
+                if this.state.active == Panel::Containers
+                    && previous != this.selected_container_id()
+                {
+                    this.on_selection_changed(cx);
+                }
                 cx.notify();
             }
         });
@@ -104,6 +122,11 @@ impl RustyDocker {
             },
             state,
             service,
+            socket,
+            config_path,
+            project_selection: None,
+            project_ui: Default::default(),
+            service_pump: Self::pump(wake_rx, cx),
             focus: cx.focus_handle(),
             filter,
             logs_search,
@@ -113,13 +136,22 @@ impl RustyDocker {
             _logs_sub: logs_sub,
             _inspect_sub: inspect_sub,
             selection: [0; 5],
+            container_selection: None,
+            containers_loaded: false,
+            container_list_error: None,
+            cleanup_pending: None,
+            example_progress: None,
+            example_error: None,
+            example_selection: None,
             watched: None,
             logs_scroll: UniformListScrollHandle::new(),
             show_help: false,
             show_config: false,
             show_bulk: false,
             show_custom: false,
+            show_container_actions: false,
             terminal: None,
+            terminal_task: None,
             _tasks: Vec::new(),
         };
 
@@ -142,23 +174,6 @@ impl RustyDocker {
         if std::env::var_os("RUSTYDOCKER_HELP").is_some_and(|value| !value.is_empty()) {
             this.show_help = true;
         }
-
-        // initial data
-        this.request_all();
-
-        // event pump
-        let pump = cx.spawn(async move |this, cx| {
-            while wake_rx.recv().await.is_ok() {
-                let result = this.update(cx, |this, cx| {
-                    let batch = service::drain(&this.service, 4096);
-                    this.apply_events(batch, cx);
-                });
-                if result.is_err() {
-                    break;
-                }
-            }
-        });
-        this._tasks.push(pump);
 
         // toast expiry + refresh timer
         let expire = cx.spawn(async move |this, cx| {
@@ -202,7 +217,40 @@ impl RustyDocker {
         this
     }
 
+    fn pump(wake_rx: async_channel::Receiver<()>, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            while wake_rx.recv().await.is_ok() {
+                loop {
+                    let result = this.update(cx, |this, cx| {
+                        let batch = service::drain(&this.service, 4096);
+                        let more = batch.len() == 4096;
+                        this.apply_events(batch, cx);
+                        more
+                    });
+                    match result {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn retry_connection(&mut self, cx: &mut Context<Self>) {
+        let (service, wake_rx) = service::connect_split(self.socket.clone());
+        self.service = service;
+        self.service_pump = Self::pump(wake_rx, cx);
+        self.state.error = None;
+        self.containers_loaded = false;
+        self.container_list_error = None;
+        cx.notify();
+    }
+
     fn request_all(&self) {
+        if self.state.engine.is_none() {
+            return;
+        }
         send(&self.service, Request::Refresh(Panel::Projects));
         send(&self.service, Request::Refresh(Panel::Containers));
         send(&self.service, Request::Refresh(Panel::Images));
@@ -212,6 +260,9 @@ impl RustyDocker {
 
     fn clamp_selection(&mut self) {
         let panel = self.state.active;
+        if matches!(panel, Panel::Containers | Panel::Projects) {
+            return;
+        }
         let n = self.filtered_len(panel);
         let idx = self.selected_index(panel);
         if idx >= n {
@@ -220,15 +271,60 @@ impl RustyDocker {
     }
 
     pub fn selected_index(&self, panel: Panel) -> usize {
+        if panel == Panel::Projects {
+            return crate::views::projects::filtered_projects(self)
+                .iter()
+                .position(|project| Some(&project.key) == self.project_selection.as_ref())
+                .unwrap_or(usize::MAX);
+        }
+        if panel == Panel::Containers {
+            return crate::views::filtered_container_ids(self)
+                .iter()
+                .position(|id| Some(id) == self.container_selection.as_ref())
+                .unwrap_or(usize::MAX);
+        }
         self.selection[panel.index()]
     }
 
     pub fn set_selected(&mut self, panel: Panel, idx: usize) {
+        if panel == Panel::Projects {
+            self.project_selection = crate::views::projects::filtered_projects(self)
+                .get(idx)
+                .map(|project| project.key.clone());
+            return;
+        }
+        if panel == Panel::Containers {
+            self.select_container(crate::views::filtered_container_ids(self).get(idx).cloned());
+            return;
+        }
         self.selection[panel.index()] = idx;
     }
 
+    fn select_container(&mut self, id: Option<String>) {
+        if self.container_selection != id {
+            self.container_selection = id;
+            self.clear_container_details();
+        }
+    }
+
+    fn clear_container_details(&mut self) {
+        self.show_container_actions = false;
+        self.watched = None;
+        self.state.logs.select("", true);
+        self.state.stats = None;
+        self.state.stats_container = None;
+        self.state.stats_history.clear();
+        self.state.inspect = None;
+        self.terminal_task = None;
+        if let Some(mut terminal) = self.terminal.take() {
+            terminal.kill();
+        }
+    }
+
     pub fn send(&self, req: Request) {
-        send(&self.service, req);
+        if self.state.engine.is_some() {
+            send(&self.service, req);
+        }
     }
 
     pub fn apply_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
@@ -239,19 +335,52 @@ impl RustyDocker {
     }
 
     fn apply_event(&mut self, event: Event, cx: &mut Context<Self>) {
+        if self.state.engine.is_none()
+            && !matches!(event, Event::Connected { .. } | Event::Disconnected { .. })
+        {
+            return;
+        }
         match event {
             Event::Connected { engine } => {
                 self.state.engine = Some(engine);
                 self.state.error = None;
+                self.request_all();
             }
             Event::Disconnected { reason } => {
-                self.state.error = Some(reason.clone());
-                self.state.push_toast(Toast::error(reason));
+                self.project_ui = Default::default();
+                self.state.engine = None;
+                self.state.error = Some(reason);
+                self.state.busy = false;
+                self.state.confirm = None;
+                self.show_bulk = false;
+                self.show_custom = false;
+                self.cleanup_pending = None;
+                self.example_progress = None;
+                self.clear_container_details();
             }
             Event::Containers(items) => {
+                let previous = self.selected_container_id();
                 self.state.containers = items;
-                self.state.error = None;
-                self.clamp(self_panel_len(&self.state, Panel::Containers));
+                self.container_list_error = None;
+                if let Some(id) = self.example_selection.as_ref()
+                    && self.state.selected_container(id).is_some()
+                {
+                    self.state.detail_tab = DetailTab::Logs;
+                    let id = self.example_selection.take();
+                    self.select_container(id);
+                } else if let Some(id) = self.container_selection.as_deref() {
+                    if self.state.selected_container(id).is_none() {
+                        self.select_container(None);
+                    }
+                } else if !self.containers_loaded {
+                    let initial = self.selection[Panel::Containers.index()];
+                    self.set_selected(Panel::Containers, initial);
+                }
+                let first_load = !self.containers_loaded;
+                self.containers_loaded = true;
+                if first_load || previous != self.selected_container_id() {
+                    self.on_selection_changed(cx);
+                }
                 // Screenshot QA seed: open the in-app terminal once a
                 // container is known. No-op in normal use.
                 if self.terminal.is_none()
@@ -263,6 +392,7 @@ impl RustyDocker {
                     self.open_terminal(cx);
                 }
             }
+            Event::ContainerListFailed(message) => self.container_list_error = Some(message),
             Event::Images(items) => {
                 self.state.images = items;
                 self.clamp_panel(Panel::Images);
@@ -277,13 +407,27 @@ impl RustyDocker {
             }
             Event::Projects(items) => {
                 self.state.projects = items;
-                self.clamp_panel(Panel::Projects);
+                if self.project_selection.is_none() && self.state.active == Panel::Projects {
+                    self.set_selected(Panel::Projects, self.selection[Panel::Projects.index()]);
+                }
+            }
+            Event::ProjectFolderValidated { ticket, result } => {
+                self.project_folder_validated(&ticket, result, cx)
+            }
+            Event::ProjectBuildProgress { id, message } => {
+                self.project_build_progress(&id, message)
+            }
+            Event::ProjectBuildFinished { id, result } => {
+                self.project_build_finished(&id, result, cx)
             }
             Event::Logs {
                 container,
                 lines,
                 replace,
             } => {
+                if self.watched.as_deref() != Some(container.as_str()) {
+                    return;
+                }
                 if replace || self.state.logs.container() != Some(container.as_str()) {
                     self.state.logs.select(&container, true);
                 }
@@ -293,9 +437,7 @@ impl RustyDocker {
                 }
             }
             Event::Stats { container, stats } => {
-                if self.state.stats_container.as_deref() == Some(container.as_str())
-                    || self.state.stats_container.is_none()
-                {
+                if self.state.stats_container.as_deref() == Some(container.as_str()) {
                     self.state.stats = Some(stats);
                     self.state.stats_history.push_back(docker_core::StatsPoint {
                         cpu_percent: stats.cpu_percent,
@@ -307,6 +449,9 @@ impl RustyDocker {
                 }
             }
             Event::Inspect { target, json } => {
+                if crate::views::inspect_target_for_selection(self).as_ref() != Some(&target) {
+                    return;
+                }
                 self.state.inspect = Some(InspectView {
                     title: format!("{} {}", target.kind(), target.id()),
                     json,
@@ -325,11 +470,27 @@ impl RustyDocker {
                 self.state.push_toast(Toast::error(message));
             }
             Event::Busy(busy) => self.state.busy = busy,
+            Event::CleanupPreview { kind, result } => {
+                if self.cleanup_pending.take() == Some(kind) {
+                    self.show_cleanup_preview(kind, result);
+                }
+            }
+            Event::ExampleProgress(progress) => self.example_progress = Some(progress),
+            Event::ExampleFinished(result) => {
+                self.example_progress = None;
+                match result {
+                    Ok(id) => {
+                        self.example_selection = Some(id);
+                        self.state.push_toast(Toast::ok("Example started."));
+                        self.request_all();
+                    }
+                    Err(error) => self.example_error = Some(error),
+                }
+            }
         }
         let _ = cx;
     }
 
-    fn clamp(&mut self, _n: usize) {}
     fn clamp_panel(&mut self, panel: Panel) {
         let n = self.state.panel_len(panel);
         let idx = self.selected_index(panel);
@@ -343,6 +504,9 @@ impl RustyDocker {
     pub fn focus_panel(&mut self, panel: Panel, cx: &mut Context<Self>, window: &mut Window) {
         let changed = self.state.active != panel;
         self.state.active = panel;
+        if changed {
+            self.show_container_actions = false;
+        }
         // A filter typed in one section should not silently hide items in the
         // next one, especially for someone opening Docker for the first time.
         if changed && !self.state.filter.is_empty() {
@@ -382,7 +546,15 @@ impl RustyDocker {
         if n == 0 {
             return;
         }
-        let cur = self.selected_index(panel) as isize;
+        let cur = self.selected_index(panel).min(n - 1) as isize;
+        if matches!(panel, Panel::Containers | Panel::Projects)
+            && self.selected_index(panel) == usize::MAX
+        {
+            self.set_selected(panel, if delta < 0 { n - 1 } else { 0 });
+            self.on_selection_changed(cx);
+            cx.notify();
+            return;
+        }
         let next = (cur + delta).clamp(0, n as isize - 1);
         self.set_selected(panel, next as usize);
         self.on_selection_changed(cx);
@@ -446,8 +618,9 @@ impl RustyDocker {
     }
 
     pub fn selected_container_id(&self) -> Option<String> {
-        let ids = crate::views::filtered_container_ids(self);
-        ids.get(self.selected_index(Panel::Containers)).cloned()
+        let id = self.container_selection.as_ref()?;
+        let container = self.state.selected_container(id)?;
+        crate::views::container_is_visible(self, container).then(|| id.clone())
     }
 
     fn watch_stats_selected(&mut self) {
@@ -545,15 +718,17 @@ impl RustyDocker {
     /// VT100/xterm, and renders inside the app. No external terminal popup.
     pub fn open_terminal(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_container_id() {
-            if let Some(existing) = self.terminal.as_mut() {
-                existing.kill();
-            }
             match crate::terminal::Terminal::spawn(
+                &docker_core::docker_host(self.socket.as_deref()),
                 &id,
                 crate::terminal::DEFAULT_ROWS,
                 crate::terminal::DEFAULT_COLS,
             ) {
                 Ok((term, rx)) => {
+                    self.terminal_task = None;
+                    if let Some(mut existing) = self.terminal.take() {
+                        existing.kill();
+                    }
                     self.terminal = Some(term);
                     self.state.detail_tab = DetailTab::Terminal;
                     let task = cx.spawn(async move |this, cx| {
@@ -572,7 +747,7 @@ impl RustyDocker {
                             cx.notify();
                         });
                     });
-                    self._tasks.push(task);
+                    self.terminal_task = Some(task);
                 }
                 Err(e) => self
                     .state
@@ -620,15 +795,10 @@ impl RustyDocker {
     pub fn request_delete(&mut self, cx: &mut Context<Self>) {
         if let Some(req) = crate::views::delete_request_for_selection(self) {
             let (title, body) = crate::views::delete_prompt_for_selection(self);
-            let confirm_label = if self.state.active == Panel::Projects {
-                "Stop"
-            } else {
-                "Remove"
-            };
             self.state.confirm = Some(Confirm {
                 title,
                 body,
-                confirm_label: confirm_label.into(),
+                confirm_label: "Remove".into(),
                 request: req,
             });
             cx.notify();
@@ -656,7 +826,7 @@ impl RustyDocker {
         } else {
             config::ThemeChoice::Light
         };
-        let _ = self.state.config.save();
+        let _ = self.state.config.save_to(&self.config_path);
         window.refresh();
         cx.notify();
     }
@@ -675,7 +845,7 @@ impl RustyDocker {
             Some(self.cfg.terminal.clone())
         };
         self.state.show_stopped = self.cfg.show_stopped;
-        match self.state.config.save() {
+        match self.state.config.save_to(&self.config_path) {
             Ok(()) => {
                 self.state.push_toast(Toast::ok("config saved"));
                 self.show_config = false;
@@ -695,40 +865,64 @@ impl RustyDocker {
         }
     }
 
-    pub fn prune(&mut self, kind: PruneKind, cx: &mut Context<Self>) {
-        let (title, body) = match kind {
-            PruneKind::Containers => (
-                "Clean up stopped containers",
-                "Remove every stopped container? This cannot be undone.",
-            ),
-            PruneKind::Images => (
-                "Clean up unused images",
-                "Remove every image that no container uses? This cannot be undone.",
-            ),
-            PruneKind::Volumes => (
-                "Clean up unused volumes",
-                "Remove every volume that no container uses? Any data stored in them will be lost.",
-            ),
-            PruneKind::Networks => (
-                "Clean up unused networks",
-                "Remove every network that no container uses? This cannot be undone.",
-            ),
-            PruneKind::All => (
-                "Clean up everything unused",
-                "Remove all stopped containers, unused images, volumes and networks? This cannot be undone.",
-            ),
+    pub fn review_cleanup(&mut self, kind: PruneKind, cx: &mut Context<Self>) {
+        if self.state.engine.is_none() || self.cleanup_pending.is_some() {
+            return;
+        }
+        self.cleanup_pending = Some(kind);
+        self.send(Request::PreviewCleanup(kind));
+        self.show_bulk = false;
+        self.state
+            .push_toast(Toast::ok("Checking which items can be removed…"));
+        cx.notify();
+    }
+
+    fn show_cleanup_preview(
+        &mut self,
+        kind: PruneKind,
+        result: Result<Vec<docker_core::CleanupItem>, String>,
+    ) {
+        let items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                self.state
+                    .push_toast(Toast::error(format!("Could not review cleanup. {error}")));
+                return;
+            }
+        };
+        let body = if items.is_empty() {
+            format!("No {} are eligible for cleanup.", kind.label())
+        } else if kind == PruneKind::Volumes {
+            "Deleting these volumes permanently deletes the data stored in them.".into()
+        } else if kind == PruneKind::Containers {
+            "Removing these containers deletes any files saved inside them outside mounted storage."
+                .into()
+        } else {
+            "Only the items listed here will be removed.".into()
         };
         self.state.confirm = Some(Confirm {
-            title: title.into(),
-            body: body.into(),
-            confirm_label: "Clean up".into(),
-            request: Request::Prune(kind),
+            title: format!("Review {}", kind.label()),
+            body,
+            confirm_label: format!("Remove {}", items.len()),
+            request: Request::RemoveReviewed { kind, items },
         });
-        self.show_bulk = false;
+    }
+
+    pub fn run_example(&mut self, cx: &mut Context<Self>) {
+        if self.state.engine.is_none() || self.example_progress.is_some() {
+            return;
+        }
+        self.example_error = None;
+        self.example_progress = Some("Preparing the example…");
+        self.send(Request::RunExample);
         cx.notify();
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>, window: &mut Window) {
+        if self.project_ui.close_dialog() {
+            cx.notify();
+            return;
+        }
         if self.show_help
             || self.show_config
             || self.show_bulk
@@ -751,7 +945,11 @@ impl RustyDocker {
         } else {
             // clear list selection
             let panel = self.state.active;
-            self.set_selected(panel, 0);
+            if panel == Panel::Containers {
+                self.select_container(None);
+            } else {
+                self.set_selected(panel, 0);
+            }
         }
         cx.notify();
     }
@@ -759,6 +957,53 @@ impl RustyDocker {
     // ---- rendering ---------------------------------------------------------
 
     pub fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use ui_kit::widgets as w;
+
+        if self.state.engine.is_none() {
+            let content = if let Some(error) = &self.state.error {
+                let reason = error.to_ascii_lowercase();
+                let (title, next_step) = if reason.contains("permission denied") {
+                    (
+                        "RustyDocker can’t access Docker",
+                        "Check your access to the Docker socket, then retry.",
+                    )
+                } else if reason.contains("no such file")
+                    || reason.contains("socket not found")
+                    || reason.contains("connection refused")
+                {
+                    (
+                        "Docker isn’t reachable",
+                        "Start Docker or check the configured socket, then retry.",
+                    )
+                } else {
+                    (
+                        "Couldn’t connect to Docker",
+                        "Check that Docker is running and that RustyDocker can access it.",
+                    )
+                };
+                w::v_flex()
+                    .max_w(px(460.0))
+                    .gap_3()
+                    .child(w::title(title, cx))
+                    .child(w::muted(next_step, cx))
+                    .child(w::muted(error.clone(), cx))
+                    .child(
+                        w::button("docker-retry", "Retry", w::Btn::Accent, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.retry_connection(cx))),
+                    )
+                    .into_any_element()
+            } else {
+                w::title("Connecting to Docker…", cx).into_any_element()
+            };
+            return w::v_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .p_5()
+                .child(content)
+                .into_any_element();
+        }
         match self.state.active {
             Panel::Projects => crate::views::projects::render(self, cx).into_any_element(),
             Panel::Containers => crate::views::containers::render(self, cx).into_any_element(),
@@ -774,10 +1019,6 @@ fn clipboard_text(item: &gpui::ClipboardItem) -> Option<String> {
         gpui::ClipboardEntry::String(string) => Some(string.text.clone()),
         _ => None,
     })
-}
-
-fn self_panel_len(state: &AppState, panel: Panel) -> usize {
-    state.panel_len(panel)
 }
 
 impl Render for RustyDocker {
@@ -901,7 +1142,9 @@ impl Render for RustyDocker {
                 crate::views::projects::compose(this, docker_core::ComposeAction::UpProject, cx)
             }))
             .on_action(cx.listener(|this, _: &actions::ComposeDown, _, cx| {
-                crate::views::projects::compose(this, docker_core::ComposeAction::DownProject, cx)
+                if this.state.active == Panel::Projects {
+                    this.request_delete(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &actions::ComposeRestart, _, cx| {
                 crate::views::projects::compose(
@@ -964,8 +1207,10 @@ impl Render for RustyDocker {
 
 impl RustyDocker {
     pub fn toggle_bulk(&mut self, cx: &mut Context<Self>) {
-        self.show_bulk = !self.show_bulk;
-        cx.notify();
+        if self.state.engine.is_some() {
+            self.show_bulk = !self.show_bulk;
+            cx.notify();
+        }
     }
     pub fn open_config(&mut self, cx: &mut Context<Self>) {
         self.cfg.refresh_ms = self.state.config.refresh_ms;

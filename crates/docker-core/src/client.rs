@@ -74,6 +74,11 @@ struct Service {
     logs_task: Mutex<Option<TaskHandle<()>>>,
     stats_task: Mutex<Option<TaskHandle<()>>>,
     busy: std::sync::atomic::AtomicUsize,
+    example: tokio::sync::Mutex<()>,
+    compose_actions: tokio::sync::Mutex<()>,
+    project_build: tokio::sync::Mutex<()>,
+    containers_refresh: tokio::sync::Mutex<()>,
+    host: String,
 }
 
 /// Start the Docker service. Returns immediately; connection errors arrive as
@@ -83,7 +88,7 @@ pub fn spawn(socket: Option<PathBuf>, wake: Wake) -> ServiceHandle {
     let (event_tx, event_rx) = mpsc::channel::<Event>();
     let sink = EventSink {
         tx: Arc::new(Mutex::new(event_tx)),
-        wake,
+        wake: Arc::clone(&wake),
     };
 
     let thread = std::thread::Builder::new()
@@ -102,6 +107,7 @@ pub fn spawn(socket: Option<PathBuf>, wake: Wake) -> ServiceHandle {
             let _ = event_tx.send(Event::Disconnected {
                 reason: format!("could not start docker-service thread: {err}"),
             });
+            (wake)();
             ServiceHandle {
                 tx,
                 rx: event_rx,
@@ -122,21 +128,24 @@ fn service_thread(socket: Option<PathBuf>, requests: Receiver<Request>, sink: Ev
         }
     };
 
-    let docker = match make_docker(socket.as_deref()) {
+    let host = docker_host(socket.as_deref());
+    let docker = match Docker::connect_with_local(&host, 120, bollard::API_DEFAULT_VERSION) {
         Ok(docker) => docker,
         Err(err) => {
             sink.send(Event::Disconnected {
-                reason: err.message(),
+                reason: DockerError::Connect(err.to_string()).message(),
             });
             return;
         }
     };
 
-    let engine = rt
-        .block_on(async { docker.version().await })
-        .ok()
-        .and_then(|v| v.version)
-        .unwrap_or_else(|| "unknown".to_owned());
+    let engine = match rt.block_on(engine_version(&docker)) {
+        Ok(engine) => engine,
+        Err(reason) => {
+            sink.send(Event::Disconnected { reason });
+            return;
+        }
+    };
     sink.send(Event::Connected { engine });
 
     let service = Arc::new(Service {
@@ -146,6 +155,11 @@ fn service_thread(socket: Option<PathBuf>, requests: Receiver<Request>, sink: Ev
         logs_task: Mutex::new(None),
         stats_task: Mutex::new(None),
         busy: std::sync::atomic::AtomicUsize::new(0),
+        example: tokio::sync::Mutex::new(()),
+        compose_actions: tokio::sync::Mutex::new(()),
+        project_build: tokio::sync::Mutex::new(()),
+        containers_refresh: tokio::sync::Mutex::new(()),
+        host,
     });
 
     while let Ok(request) = requests.recv() {
@@ -160,18 +174,48 @@ fn service_thread(socket: Option<PathBuf>, requests: Receiver<Request>, sink: Ev
     rt.shutdown_timeout(Duration::from_millis(250));
 }
 
-fn make_docker(socket: Option<&Path>) -> Result<Docker, DockerError> {
+async fn engine_version(docker: &Docker) -> Result<String, String> {
+    match tokio::time::timeout(Duration::from_secs(5), docker.version()).await {
+        Ok(Ok(version)) => Ok(version
+            .version
+            .unwrap_or_else(|| "Version unavailable".into())),
+        Ok(Err(error)) => {
+            let mut message = error.to_string();
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                let text = cause.to_string();
+                if !message.contains(&text) {
+                    message.push_str(". ");
+                    message.push_str(&text);
+                }
+                source = cause.source();
+            }
+            Err(message)
+        }
+        Err(_) => Err("Docker did not respond within 5 seconds.".into()),
+    }
+}
+
+/// Resolve the same Docker endpoint for Bollard and Docker CLI commands.
+pub fn docker_host(socket: Option<&Path>) -> String {
+    #[cfg(unix)]
+    let (scheme, default) = ("unix://", "unix:///var/run/docker.sock");
+    #[cfg(windows)]
+    let (scheme, default) = ("npipe://", "npipe:////./pipe/docker_engine");
+
     match socket {
         Some(path) => {
-            let mut path = path.to_string_lossy().into_owned();
-            if !path.contains("://") {
-                path = format!("unix://{path}");
+            let path = path.to_string_lossy();
+            if path.contains("://") {
+                path.into_owned()
+            } else {
+                format!("{scheme}{path}")
             }
-            Docker::connect_with_unix(&path, 120, bollard::API_DEFAULT_VERSION)
-                .map_err(|err| DockerError::Connect(err.to_string()))
         }
-        None => Docker::connect_with_local_defaults()
-            .map_err(|err| DockerError::Connect(err.to_string())),
+        None => std::env::var("DOCKER_HOST")
+            .ok()
+            .filter(|host| host.starts_with(scheme))
+            .unwrap_or_else(|| default.into()),
     }
 }
 
@@ -271,13 +315,34 @@ impl Service {
                 };
                 self.finish(result);
             }
+            Request::PreviewCleanup(kind) => {
+                let result = crate::cleanup::candidates(&self.docker, kind)
+                    .await
+                    .map_err(|err| err.message());
+                self.sink.send(Event::CleanupPreview { kind, result });
+            }
+            Request::RemoveReviewed { kind, items } => {
+                self.run(crate::cleanup::remove_reviewed(&self.docker, kind, items))
+                    .await;
+            }
+            Request::RunExample => {
+                let Ok(_guard) = self.example.try_lock() else {
+                    return;
+                };
+                let result = crate::example::run(&self.docker, &self.sink)
+                    .await
+                    .map_err(|err| err.message());
+                self.sink.send(Event::ExampleFinished(result));
+            }
             Request::Inspect(target) => {
                 let result = match &target {
                     InspectTarget::Container(id) => containers::inspect(&self.docker, id).await,
                     InspectTarget::Image(id) => images::inspect(&self.docker, id).await,
                     InspectTarget::Volume(name) => volumes::inspect(&self.docker, name).await,
                     InspectTarget::Network(id) => networks::inspect(&self.docker, id).await,
-                    InspectTarget::Project(name) => compose::inspect(&self.docker, name).await,
+                    InspectTarget::Project(name) => {
+                        compose::inspect(&self.docker, &self.host, name).await
+                    }
                 };
                 match result {
                     Ok(json) => self.sink.send(Event::Inspect { target, json }),
@@ -293,11 +358,56 @@ impl Service {
                 }),
             },
             Request::ComposeAction { project, action } => {
-                self.run(compose::action(&self.docker, &project, action))
+                let _guard = self.compose_actions.lock().await;
+                self.run(compose::action(&self.docker, &self.host, &project, action))
                     .await;
             }
+            Request::ValidateProjectFolder { ticket, directory } => {
+                let result = crate::project::validate_folder(&self.docker, &self.host, &directory)
+                    .await
+                    .map_err(|error| error.message());
+                self.sink
+                    .send(Event::ProjectFolderValidated { ticket, result });
+            }
+            Request::SavedComposeAction { folder, action } => {
+                let _guard = self.compose_actions.lock().await;
+                if let crate::ProjectKind::Compose { name } = folder.kind {
+                    self.run(compose::folder_action(
+                        &self.docker,
+                        &self.host,
+                        &folder.directory,
+                        &name,
+                        action,
+                    ))
+                    .await;
+                }
+            }
+            Request::BuildProject {
+                id,
+                directory,
+                settings,
+                environment,
+            } => {
+                let result = if let Ok(_guard) = self.project_build.try_lock() {
+                    crate::project::build_and_run(
+                        &self.docker,
+                        &self.host,
+                        &id,
+                        &directory,
+                        settings,
+                        environment,
+                        &self.sink,
+                    )
+                    .await
+                    .map_err(|error| error.message())
+                } else {
+                    Err("Another project is already building.".into())
+                };
+                self.sink.send(Event::ProjectBuildFinished { id, result });
+            }
             Request::RunCustom { container, command } => {
-                self.run(compose::run_custom(&container, &command)).await;
+                self.run(compose::run_custom(&self.host, &container, &command))
+                    .await;
             }
             Request::OpenProject(path) => match compose::open(&path) {
                 Ok(message) => self.sink.send(Event::ActionDone { message }),
@@ -340,8 +450,26 @@ impl Service {
     }
 
     async fn refresh(&self, panel: Panel) {
+        if panel == Panel::Containers {
+            let Ok(_guard) = self.containers_refresh.try_lock() else {
+                return;
+            };
+            let result =
+                tokio::time::timeout(Duration::from_secs(5), containers::list(&self.docker)).await;
+            match result {
+                Ok(Ok(items)) => self.sink.send(Event::Containers(items)),
+                Err(_) => self.sink.send(Event::Disconnected {
+                    reason: "Docker did not respond while loading containers.".into(),
+                }),
+                Ok(Err(error)) => match engine_version(&self.docker).await {
+                    Err(reason) => self.sink.send(Event::Disconnected { reason }),
+                    Ok(_) => self.sink.send(Event::ContainerListFailed(error.message())),
+                },
+            }
+            return;
+        }
         let result = match panel {
-            Panel::Containers => containers::list(&self.docker).await.map(Event::Containers),
+            Panel::Containers => unreachable!(),
             Panel::Images => images::list(&self.docker).await.map(Event::Images),
             Panel::Volumes => volumes::list(&self.docker).await.map(Event::Volumes),
             Panel::Networks => networks::list(&self.docker).await.map(Event::Networks),

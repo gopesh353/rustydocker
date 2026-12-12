@@ -74,6 +74,7 @@ impl Terminal {
     /// Spawn `docker exec -it <container> sh` in a PTY.
     /// Returns a receiver for raw output bytes; feed `advance`.
     pub fn spawn(
+        host: &str,
         container: &str,
         rows: usize,
         cols: usize,
@@ -95,6 +96,8 @@ impl Terminal {
             .map_err(|err| format!("cannot open pty: {err}"))?;
 
         let mut cmd = CommandBuilder::new("docker");
+        cmd.arg("--host");
+        cmd.arg(host);
         cmd.arg("exec");
         cmd.arg("-it");
         cmd.arg(container);

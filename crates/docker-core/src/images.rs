@@ -24,8 +24,28 @@ pub(crate) async fn list(docker: &Docker) -> Result<Vec<ImageSummary>, DockerErr
 }
 
 pub(crate) async fn remove(docker: &Docker, id: &str) -> Result<String, DockerError> {
+    remove_with_options(docker, id, None).await
+}
+
+pub(crate) async fn remove_reviewed(docker: &Docker, id: &str) -> Result<String, DockerError> {
+    remove_with_options(
+        docker,
+        id,
+        Some(RemoveImageOptions {
+            noprune: true,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+async fn remove_with_options(
+    docker: &Docker,
+    id: &str,
+    options: Option<RemoveImageOptions>,
+) -> Result<String, DockerError> {
     let items = docker
-        .remove_image(id, None::<RemoveImageOptions>, None)
+        .remove_image(id, options, None)
         .await
         .map_err(|err| {
             let text = err.to_string();

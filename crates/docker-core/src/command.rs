@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::types::{ContainerStats, LogLine, LogOptions, Panel};
+use crate::{ProjectFolder, RunEnvironment, RunSettings};
 
 /// Called by the service whenever it has produced an event. The UI wires this
 /// to `egui::Context::request_repaint` so nothing polls.
@@ -69,7 +70,7 @@ impl PruneKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Containers => "stopped containers",
-            Self::Images => "dangling images",
+            Self::Images => "untagged images",
             Self::Volumes => "unused volumes",
             Self::Networks => "unused networks",
             Self::All => "everything unused",
@@ -111,11 +112,19 @@ impl InspectTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposeAction {
     UpProject,
+    StopProject,
     DownProject,
     RestartProject,
     UpService { service: String },
     DownService { service: String },
     RestartService { service: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CleanupItem {
+    pub id: String,
+    pub name: String,
+    pub created: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,11 +159,31 @@ pub enum Request {
         action: NetworkAction,
     },
     Prune(PruneKind),
+    PreviewCleanup(PruneKind),
+    RemoveReviewed {
+        kind: PruneKind,
+        items: Vec<CleanupItem>,
+    },
+    RunExample,
     Inspect(InspectTarget),
     ImageLayers(String),
     ComposeAction {
         project: String,
         action: ComposeAction,
+    },
+    ValidateProjectFolder {
+        ticket: String,
+        directory: PathBuf,
+    },
+    SavedComposeAction {
+        folder: ProjectFolder,
+        action: ComposeAction,
+    },
+    BuildProject {
+        id: String,
+        directory: PathBuf,
+        settings: RunSettings,
+        environment: RunEnvironment,
     },
     /// Run a configured custom command inside a container.
     RunCustom {
@@ -174,11 +203,30 @@ pub enum Event {
     Disconnected {
         reason: String,
     },
+    CleanupPreview {
+        kind: PruneKind,
+        result: Result<Vec<CleanupItem>, String>,
+    },
+    ExampleProgress(&'static str),
+    ExampleFinished(Result<String, String>),
     Containers(Vec<crate::types::ContainerSummary>),
+    ContainerListFailed(String),
     Images(Vec<crate::types::ImageSummary>),
     Volumes(Vec<crate::types::VolumeSummary>),
     Networks(Vec<crate::types::NetworkSummary>),
     Projects(Vec<crate::types::ComposeProject>),
+    ProjectFolderValidated {
+        ticket: String,
+        result: Result<ProjectFolder, String>,
+    },
+    ProjectBuildProgress {
+        id: String,
+        message: String,
+    },
+    ProjectBuildFinished {
+        id: String,
+        result: Result<String, String>,
+    },
     /// A batch of log lines for `container`. `replace` clears the buffer first.
     Logs {
         container: String,

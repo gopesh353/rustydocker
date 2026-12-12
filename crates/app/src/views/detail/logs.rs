@@ -28,6 +28,16 @@ pub fn render(
     }
 
     let count = lines.len();
+    let empty = if count == 0 {
+        let message = if needle.is_empty() || logs.lines().next().is_none() {
+            "No logs yet. Output from this container will appear here."
+        } else {
+            "No logs match your search."
+        };
+        Some(w::empty_state("icons/scroll-text.svg", message, "", cx))
+    } else {
+        None
+    };
     let lines = std::sync::Arc::new(lines);
     let scroll: UniformListScrollHandle = app.logs_scroll.clone();
     let fg = t.foreground;
@@ -107,7 +117,8 @@ pub fn render(
         .min_h_0()
         .h_full()
         .child(search)
-        .child(list)
+        .children(empty)
+        .when(count > 0, |body| body.child(list))
         .into_any_element()
 }
 

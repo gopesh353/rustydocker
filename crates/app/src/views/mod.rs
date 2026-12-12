@@ -7,6 +7,7 @@ pub mod helpers;
 pub mod images;
 pub mod networks;
 pub mod overlays;
+pub mod project_dialogs;
 pub mod projects;
 pub mod volumes;
 
@@ -18,7 +19,7 @@ use docker_core::{InspectTarget, Panel, Request};
 /// Number of visible rows in `panel` after fuzzy filtering.
 pub fn filtered_len(app: &RustyDocker, panel: Panel) -> usize {
     match panel {
-        Panel::Projects => filtered_projects(app).len(),
+        Panel::Projects => projects::filtered_projects(app).len(),
         Panel::Containers => filtered_container_ids(app).len(),
         Panel::Images => filtered_images(app).len(),
         Panel::Volumes => filtered_volumes(app).len(),
@@ -27,14 +28,18 @@ pub fn filtered_len(app: &RustyDocker, panel: Panel) -> usize {
 }
 
 pub fn filtered_container_ids(app: &RustyDocker) -> Vec<String> {
-    let filter = app.state.filter.trim();
     app.state
         .containers
         .iter()
-        .filter(|c| app.state.show_stopped || c.state.is_running())
-        .filter(|c| fuzzy_match(c.display_name(), filter) || fuzzy_match(&c.image, filter))
+        .filter(|c| container_is_visible(app, c))
         .map(|c| c.id.clone())
         .collect()
+}
+
+pub fn container_is_visible(app: &RustyDocker, container: &docker_core::ContainerSummary) -> bool {
+    let filter = app.state.filter.trim();
+    (app.state.show_stopped || container.state.is_running())
+        && (fuzzy_match(container.display_name(), filter) || fuzzy_match(&container.image, filter))
 }
 
 pub fn filtered_images(app: &RustyDocker) -> Vec<&docker_core::ImageSummary> {
@@ -61,15 +66,6 @@ pub fn filtered_networks(app: &RustyDocker) -> Vec<&docker_core::NetworkSummary>
         .networks
         .iter()
         .filter(|n| fuzzy_match(&n.name, filter) || fuzzy_match(&n.driver, filter))
-        .collect()
-}
-
-pub fn filtered_projects(app: &RustyDocker) -> Vec<&docker_core::ComposeProject> {
-    let filter = app.state.filter.trim();
-    app.state
-        .projects
-        .iter()
-        .filter(|p| fuzzy_match(&p.name, filter))
         .collect()
 }
 
@@ -115,12 +111,8 @@ pub fn delete_request_for_selection(app: &RustyDocker) -> Option<Request> {
                 id: n.id.clone(),
                 action: docker_core::NetworkAction::Remove,
             }),
-        Panel::Projects => filtered_projects(app)
-            .get(app.selected_index(Panel::Projects))
-            .map(|p| Request::ComposeAction {
-                project: p.name.clone(),
-                action: docker_core::ComposeAction::DownProject,
-            }),
+        Panel::Projects => projects::selected_project(app)
+            .and_then(|project| project.request(docker_core::ComposeAction::DownProject)),
     }
 }
 
@@ -138,7 +130,9 @@ pub fn delete_prompt_for_selection(app: &RustyDocker) -> (String, String) {
             );
             (
                 "Remove container".into(),
-                format!("Remove \"{name}\"? This cannot be undone."),
+                format!(
+                    "Remove \"{name}\"? Files saved inside this container outside mounted storage will be lost."
+                ),
             )
         }
         Panel::Images => {
@@ -171,20 +165,14 @@ pub fn delete_prompt_for_selection(app: &RustyDocker) -> (String, String) {
             );
             (
                 "Remove network".into(),
-                format!("Remove \"{name}\"? Containers using it will be disconnected."),
+                format!(
+                    "Remove \"{name}\"? Docker only removes networks with no active connections."
+                ),
             )
         }
-        Panel::Projects => {
-            let name = item(
-                filtered_projects(app)
-                    .get(app.selected_index(Panel::Projects))
-                    .map(|p| p.name.clone()),
-            );
-            (
-                "Stop project".into(),
-                format!("Stop all services in \"{name}\"?"),
-            )
-        }
+        Panel::Projects => projects::selected_project(app)
+            .map(|project| project.remove_prompt())
+            .unwrap_or_default(),
     }
 }
 
@@ -234,9 +222,9 @@ pub fn chrome_header(
 
 fn panel_description(panel: Panel) -> &'static str {
     match panel {
-        Panel::Projects => "Compose projects found on this machine.",
+        Panel::Projects => "Run apps from a Compose file or Dockerfile.",
         Panel::Containers => "Apps and services running on this machine.",
-        Panel::Images => "Downloaded images that containers are created from.",
+        Panel::Images => "Templates used to create containers.",
         Panel::Volumes => "Storage that keeps data after a container is removed.",
         Panel::Networks => "Private networks that containers use to talk to each other.",
     }
